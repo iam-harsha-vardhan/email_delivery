@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 import datetime
 import re
 import ipaddress
+from collections import Counter
 import pandas as pd
 import pytz
 import base64
@@ -722,8 +723,13 @@ for (domain, from_val, subject), info in asset_map.items():
 
         ips = sorted({r["IP"] for r in identifier_rows_for_asset if r["IP"] and r["IP"] != "-"})
         row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "IP": ", ".join(ips) or "-", "is_new": any_new}
+        ip_counts = Counter(r["IP"] for r in identifier_rows_for_asset if r["IP"] and r["IP"] != "-")
+        row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "Total deliveries": len(identifier_rows_for_asset), "IP breakdown": ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-", "is_new": any_new}
         for em in valid_emails:
             row[em.split('@')[0]] = "✅" if em in identifier_accounts else "❌"
+            account_rows = [r for r in identifier_rows_for_asset if r["account"] == em]
+            account_ips = list(dict.fromkeys(r["IP"] for r in account_rows if r["IP"] and r["IP"] != "-"))
+            row[em.split('@')[0]] = ", ".join(account_ips) if account_ips else ("No IP" if account_rows else "-")
         identifier_rows.append((latest_dt, row))
 
 identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[0] is None, x[0]), reverse=True)]
@@ -731,6 +737,7 @@ if identifier_rows_sorted:
     identifier_df = pd.DataFrame(identifier_rows_sorted)
     per_acc_cols = [e.split('@')[0] for e in valid_emails]
     display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","IP"] + per_acc_cols + ["is_new"]
+    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total deliveries","IP breakdown"] + per_acc_cols + ["is_new"]
     identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
     identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
     st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
@@ -780,6 +787,7 @@ if all_keys:
         row = {
             "Domain": domain, "From": from_val, "Subject": subject, "Identifier (raw)": identifier,
             "Time (IST)": latest_str, "IP": ", ".join(sorted(ips)) or "-", "Auth": "Pass" if auth_pass_for_row else "Fail",
+            "Time (IST)": latest_str, "Auth": "Pass" if auth_pass_for_row else "Fail",
             "Identifiers (qualifying)": identifiers_cell,
             "is_new": (domain, subject, from_val, spf, dkim, dmarc, identifier) in new_email_keys,
             "Date_dt_sort": latest_dt
@@ -796,6 +804,7 @@ if all_keys:
     if not presence_df.empty:
         per_account_cols = [e.split('@')[0] for e in valid_emails]
         display_cols = ["Domain","From","Subject",f"{identifier_column_name} (raw)","Time (IST)","IP"] + per_account_cols + [f"{identifier_column_name}s (qualifying)","Auth","is_new"]
+        display_cols = ["Domain","From","Subject",f"{identifier_column_name} (raw)","Time (IST)"] + per_account_cols + [f"{identifier_column_name}s (qualifying)","Auth","is_new"]
         presence_df = apply_default_index(presence_df.reindex(columns=display_cols, fill_value="-"))
         st.dataframe(presence_df.style.apply(highlight_presence_row, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
     else:
@@ -814,4 +823,5 @@ with st.expander("Show Individual Raw Messages"):
             df_to_show = mailbox["df"].copy()
             df_to_show['UID_int'] = pd.to_numeric(df_to_show['UID'], errors='coerce')
             sorted_show = df_to_show.sort_values(by=["is_new","Date_dt","UID_int"], ascending=[False,False,False])
+            st.dataframe(apply_default_index(sorted_show.drop(columns=['UID_int'])).style.apply(highlight_new_rows, axis=1), hide_index=False, use_container_width=True)
             st.dataframe(apply_default_index(sorted_show.drop(columns=['UID_int'])).style.apply(highlight_new_rows, axis=1), hide_index=False, use_container_width=True)
