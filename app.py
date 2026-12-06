@@ -6,6 +6,7 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import datetime
 import re
+import ipaddress
 import pandas as pd
 import pytz
 import base64
@@ -31,10 +32,16 @@ def get_empty_mailbox_structure():
     return {
         "last_uid": None,
         "df": pd.DataFrame(columns=[
-            "UID", "Domain", "Subject", "From", "Message-ID", "Date", "Date_dt", "Blast/Sub ID", "Type", "SPF", "DKIM", "DMARC", "is_new"
+            "UID", "Domain", "Subject", "From", "Message-ID", "Date", "Date_dt", "Blast/Sub ID", "Type", "IP", "SPF", "DKIM", "DMARC", "is_new"
         ]),
         "uid_date_cache": {} 
     }
+
+def apply_default_index(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.index = range(1, len(df) + 1)
+    df.index.name = "#"
+    return df
 
 # ---------- Utilities ----------
 def decode_mime_words(s):
@@ -65,6 +72,58 @@ def extract_auth_results_from_headers(msg):
     if m_dkim: dkim = m_dkim.group(1).lower()
     if m_dmarc: dmarc = m_dmarc.group(1).lower()
     return spf, dkim, dmarc
+
+def validate_ip(candidate):
+    if not candidate:
+        return None
+    cleaned = candidate.strip().strip("[]();,<>")
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+def extract_sending_ip(msg):
+    # 1. Priority: Received-SPF client-ip=... (present on Gmail even on fail/softfail/neutral)
+    for spf_hdr in msg.get_all("Received-SPF", []) or []:
+        m = re.search(r'client-ip=([^\s;]+)', str(spf_hdr), re.I)
+        if m:
+            ip = validate_ip(m.group(1))
+            if ip:
+                return ip
+
+    # 2. Priority: External hop Received: from ... [IP] by mx.google.com
+    received_headers = msg.get_all("Received", []) or []
+    for rec in received_headers:
+        rec_str = str(rec)
+        if re.search(r'by\s+mx\.google\.com', rec_str, re.I):
+            for bracket_val in re.findall(r'\[([^\]]+)\]', rec_str):
+                ip = validate_ip(bracket_val)
+                if ip:
+                    return ip
+
+    # 3. Priority: Authentication-Results / ARC-Authentication-Results designates <IP>
+    for hdr_name in ("Authentication-Results", "ARC-Authentication-Results"):
+        for auth_hdr in msg.get_all(hdr_name, []) or []:
+            auth_str = str(auth_hdr)
+            for pattern in (r'client-ip=([^\s;)]+)', r'designates\s+([^\s;)]+)'):
+                m = re.search(pattern, auth_str, re.I)
+                if m:
+                    ip = validate_ip(m.group(1))
+                    if ip:
+                        return ip
+
+    # 4. Fallback: First public IP in a Received: from ... [IP] header
+    for rec in received_headers:
+        rec_str = str(rec)
+        if re.search(r'\bfrom\b', rec_str, re.I):
+            for bracket_val in re.findall(r'\[([^\]]+)\]', rec_str):
+                ip = validate_ip(bracket_val)
+                if ip:
+                    ip_obj = ipaddress.ip_address(ip)
+                    if not (ip_obj.is_private or ip_obj.is_loopback):
+                        return ip
+
+    return "-"
 
 # Sub-ID extraction
 ID_RE = re.compile(
@@ -376,7 +435,7 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
                             "Message-ID": message_id,
                             "Date": formatted, "Date_dt": dt,
                             "Blast/Sub ID": (sub_id if sub_id else (blast_id if blast_id != "-" else "-")), "Type": id_type,
-                            "SPF": spf, "DKIM": dkim, "DMARC": dmarc
+                            "IP": extract_sending_ip(msg), "SPF": spf, "DKIM": dkim, "DMARC": dmarc
                         })
                         if new_last_uid is None or (uid_s.isdigit() and int(uid_s) > int(new_last_uid)):
                             new_last_uid = uid_s
@@ -417,7 +476,7 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
                     "Message-ID": message_id,
                     "Date": formatted, "Date_dt": dt,
                     "Blast/Sub ID": (sub_id if sub_id else (blast_id if blast_id != "-" else "-")), "Type": id_type,
-                    "SPF": spf, "DKIM": dkim, "DMARC": dmarc
+                    "IP": extract_sending_ip(msg), "SPF": spf, "DKIM": dkim, "DMARC": dmarc
                 })
                 if new_last_uid is None or (uid_str.isdigit() and int(uid_str) > int(new_last_uid)):
                     new_last_uid = uid_str
@@ -452,7 +511,7 @@ column_config = {
     "Email": st.column_config.TextColumn("Email", width="medium", required=True),
     "Password": st.column_config.TextColumn("App Password", width="medium", required=True),
 }
-edited_df = st.data_editor(st.session_state.creds_df, num_rows="dynamic", column_config=column_config, key="editor", use_container_width=True, hide_index=True)
+edited_df = st.data_editor(st.session_state.creds_df, num_rows="dynamic", column_config=column_config, key="editor", use_container_width=True, hide_index=False)
 st.session_state.creds_df = edited_df
 
 # ---------- Thread-Safe Fetch Worker ----------
@@ -589,6 +648,7 @@ for email_addr in valid_emails:
             "Date": row.get("Date"),
             "Date_dt": row.get("Date_dt"),
             "Blast/Sub ID": sid or "-",
+            "IP": row.get("IP", "-"),
             "SPF": row.get("SPF"),
             "DKIM": row.get("DKIM"),
             "DMARC": row.get("DMARC"),
@@ -660,7 +720,8 @@ for (domain, from_val, subject), info in asset_map.items():
             if r.get("is_new", False):
                 any_new = True
 
-        row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "is_new": any_new}
+        ips = sorted({r["IP"] for r in identifier_rows_for_asset if r["IP"] and r["IP"] != "-"})
+        row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "IP": ", ".join(ips) or "-", "is_new": any_new}
         for em in valid_emails:
             row[em.split('@')[0]] = "✅" if em in identifier_accounts else "❌"
         identifier_rows.append((latest_dt, row))
@@ -669,10 +730,10 @@ identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[
 if identifier_rows_sorted:
     identifier_df = pd.DataFrame(identifier_rows_sorted)
     per_acc_cols = [e.split('@')[0] for e in valid_emails]
-    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)"] + per_acc_cols + ["is_new"]
+    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","IP"] + per_acc_cols + ["is_new"]
     identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
-    identifier_df = identifier_df.reindex(columns=display_cols, fill_value="-")
-    st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=True, column_config={"is_new": None}, use_container_width=True)
+    identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
+    st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
 else:
     st.info(f"No identifiers that meet the threshold of {required_accounts_count} accounts with all auths passing.")
 
@@ -696,12 +757,16 @@ if all_keys:
         latest_dt = None
         latest_str = "-"
         auth_pass_for_row = True
+        ips = set()
         for em in valid_emails:
             df_acc = st.session_state.mailbox_data[em]["df"]
             matches = df_acc[
                 (df_acc["Domain"]==domain) & (df_acc["Subject"]==subject) & (df_acc["From"]==from_val) & (df_acc["Blast/Sub ID"]==identifier)
             ]
             for _, m in matches.iterrows():
+                ip = m.get("IP", "-")
+                if ip and ip != "-":
+                    ips.add(ip)
                 dt = m.get("Date_dt")
                 if dt is not None and (latest_dt is None or dt > latest_dt):
                     latest_dt = dt
@@ -714,7 +779,7 @@ if all_keys:
         identifiers_cell = ", ".join(qual_list) if qual_list else "-"
         row = {
             "Domain": domain, "From": from_val, "Subject": subject, "Identifier (raw)": identifier,
-            "Time (IST)": latest_str, "Auth": "Pass" if auth_pass_for_row else "Fail",
+            "Time (IST)": latest_str, "IP": ", ".join(sorted(ips)) or "-", "Auth": "Pass" if auth_pass_for_row else "Fail",
             "Identifiers (qualifying)": identifiers_cell,
             "is_new": (domain, subject, from_val, spf, dkim, dmarc, identifier) in new_email_keys,
             "Date_dt_sort": latest_dt
@@ -730,9 +795,9 @@ if all_keys:
     st.subheader("📋 Email Presence Table (Newest on Top)")
     if not presence_df.empty:
         per_account_cols = [e.split('@')[0] for e in valid_emails]
-        display_cols = ["Domain","From","Subject",f"{identifier_column_name} (raw)","Time (IST)"] + per_account_cols + [f"{identifier_column_name}s (qualifying)","Auth","is_new"]
-        presence_df = presence_df.reindex(columns=display_cols, fill_value="-")
-        st.dataframe(presence_df.style.apply(highlight_presence_row, axis=1), hide_index=True, column_config={"is_new": None}, use_container_width=True)
+        display_cols = ["Domain","From","Subject",f"{identifier_column_name} (raw)","Time (IST)","IP"] + per_account_cols + [f"{identifier_column_name}s (qualifying)","Auth","is_new"]
+        presence_df = apply_default_index(presence_df.reindex(columns=display_cols, fill_value="-"))
+        st.dataframe(presence_df.style.apply(highlight_presence_row, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
     else:
         st.info("No presence rows to show.")
 else:
@@ -749,4 +814,4 @@ with st.expander("Show Individual Raw Messages"):
             df_to_show = mailbox["df"].copy()
             df_to_show['UID_int'] = pd.to_numeric(df_to_show['UID'], errors='coerce')
             sorted_show = df_to_show.sort_values(by=["is_new","Date_dt","UID_int"], ascending=[False,False,False])
-            st.dataframe(sorted_show.drop(columns=['UID_int']).style.apply(highlight_new_rows, axis=1), hide_index=True, use_container_width=True)
+            st.dataframe(apply_default_index(sorted_show.drop(columns=['UID_int'])).style.apply(highlight_new_rows, axis=1), hide_index=False, use_container_width=True)
