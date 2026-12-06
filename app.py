@@ -50,6 +50,7 @@ def decode_mime_words(s):
     if not s: return ""
     decoded = ''
     for word, enc in decode_header(s):
+    for word, enc in decode_header(str(s)):
         if isinstance(word, bytes):
             try:
                 decoded += word.decode(enc or 'utf-8', errors='ignore')
@@ -66,6 +67,7 @@ def extract_domain_from_address(address):
 
 def extract_auth_results_from_headers(msg):
     auth = msg.get("Authentication-Results", "") or " ".join(f"{h}: {v}" for h, v in msg.items())
+    auth = str(msg.get("Authentication-Results", "") or " ".join(f"{h}: {v}" for h, v in msg.items()))
     spf = dkim = dmarc = 'neutral'
     m_spf = re.search(r'spf=(\w+)', auth, re.I)
     m_dkim = re.search(r'dkim=(\w+)', auth, re.I)
@@ -343,11 +345,13 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
         
         # O(1) Fetch utilizing UID limits
         if fetch_type == 'monitor_all':
+        if fetch_type == 'monitor_all' or (fetch_type == 'monitor_incremental' and last_uid is None):
             status, data = imap.uid('search', None, 'ALL')
             if status != 'OK':
                 raise Exception('Unable to search inbox')
             uids = data[0].split() if data and data[0] else []
         elif fetch_type == 'incremental' and last_uid is not None:
+        elif fetch_type in ('incremental', 'monitor_incremental') and last_uid is not None:
             next_uid = int(last_uid) + 1
             status, data = imap.uid('search', None, f'UID {next_uid}:*')
             if status == 'OK' and data and data[0]:
@@ -557,8 +561,10 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
                 st.session_state.mailbox_data[email_addr] = get_empty_mailbox_structure()
                 
             mailbox = st.session_state.mailbox_data[email_addr]
+            account_fetch_type = ('monitor_incremental' if fetch_type == 'monitor_all' and email_addr in st.session_state.get('monitor_full_accounts', set()) else fetch_type)
             futures.append(executor.submit(
                 fetch_worker, email_addr, pwd, mailbox.get("last_uid"), fetch_type, fetch_n, fetch_unit
+                fetch_worker, email_addr, pwd, mailbox.get("last_uid"), account_fetch_type, fetch_n, fetch_unit
             ))
 
     # 3. Process completed threads and merge DataFrames
@@ -566,7 +572,11 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
         email_addr, df_new, new_uid, err = future.result()
         if err:
             errors.append(f"{email_addr}: {err}")
+        else:
+            if fetch_type == 'monitor_all':
+                st.session_state.monitor_full_accounts.add(email_addr)
         elif df_new is not None and not df_new.empty:
+        if not err and df_new is not None and not df_new.empty:
             any_run = True
             df_new["is_new"] = True # Only this exact batch gets marked as new
             mailbox = st.session_state.mailbox_data[email_addr]
@@ -613,23 +623,60 @@ def check_spam_moves(email_addr, password, df, previous):
                 current[gmail_id] = row.to_dict()
         updated = dict(previous)
         events = []
+        now = datetime.datetime.now(datetime.timezone.utc)
         for gmail_id, item in current.items():
             updated[gmail_id] = {'status': 'inbox', 'message': item}
         for gmail_id, state in previous.items():
             if gmail_id in current:
                 continue
             status, data = imap.uid('search', None, 'X-GM-MSGID', gmail_id)
+            old = previous.get(gmail_id, {})
+            first_seen = old.get('first_seen', now) if old.get('status') == 'inbox' else now
+            updated[gmail_id] = {'status': 'inbox', 'message': item, 'first_seen': first_seen, 'last_seen': now}
+        missing = [(gmail_id, state) for gmail_id, state in previous.items()
+                   if gmail_id not in current and state['status'] in ('inbox', 'missing')]
+        if missing:
+            status, folders = imap.list()
             if status != 'OK':
                 raise RuntimeError('Cannot search Spam')
             if data and data[0]:
                 item = state['message']
                 if state['status'] in ('inbox', 'missing'):
                     events.append({'Detected (IST)': datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p'),
+                raise RuntimeError('Cannot list mail folders')
+            spam_folder = None
+            for folder in folders or []:
+                if folder and re.search(rb'\\(?:Junk|Spam)(?:[ )])', folder, re.I):
+                    match = re.search(rb'^\([^)]*\)\s+(?:"[^"]*"|NIL)\s+(.+)$', folder)
+                    if match:
+                        name = match.group(1).decode('ascii')
+                        spam_folder = name if name.startswith('"') else '"' + name + '"'
+                        break
+            if not spam_folder:
+                raise RuntimeError('Gmail Spam folder was not found or is not enabled for IMAP')
+            status, _ = imap.select(spam_folder, readonly=True)
+            if status != 'OK':
+                raise RuntimeError('Cannot open Spam')
+            for gmail_id, state in missing:
+                status, data = imap.uid('search', None, 'X-GM-MSGID', gmail_id)
+                if status != 'OK':
+                    raise RuntimeError('Cannot search Spam')
+                if data and data[0]:
+                    item = state['message']
+                    first_seen = state.get('first_seen', now)
+                    last_seen = state.get('last_seen', first_seen)
+                    elapsed = max(0, int((now - first_seen).total_seconds()))
+                    events.append({'Detected (IST)': now.astimezone(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p'),
+                                   'Last seen in Inbox (IST)': last_seen.astimezone(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p'),
+                                   'Observed minutes to detection': round(elapsed / 60, 1),
                                    'Account': email_addr, 'Domain': item['Domain'], 'IP': item.get('IP', '-'),
                                    'Subject': item['Subject'], 'Blast/Sub ID': item['Blast/Sub ID'], 'Gmail ID': gmail_id})
                 updated[gmail_id] = {'status': 'spam', 'message': item}
             else:
                 updated[gmail_id] = {'status': 'missing' if state['status'] in ('inbox', 'missing') else 'other', 'message': state['message']}
+                    updated[gmail_id] = {**state, 'status': 'spam', 'observed_minutes': round(elapsed / 60, 1)}
+                else:
+                    updated[gmail_id] = {**state, 'status': 'missing'}
         return updated, events
     finally:
         try:
@@ -664,6 +711,8 @@ with col_f4:
         st.session_state.mailbox_data = {}
         st.session_state.monitor_states = {}
         st.session_state.spam_events = []
+        st.session_state.monitor_full_accounts = set()
+        st.session_state.monitor_next = 0
         st.success("Cleared all fetched emails.")
         st.rerun()
 
@@ -697,6 +746,7 @@ if 'monitor_was_enabled' not in st.session_state:
     st.session_state.monitor_was_enabled = False
 if monitor_enabled and not st.session_state.monitor_was_enabled:
     st.session_state.monitor_next = 0
+    st.session_state.monitor_full_accounts = set()
 elif monitor_enabled and st.session_state.get('monitor_interval') != monitor_minutes:
     st.session_state.monitor_next = time.monotonic() + monitor_minutes * 60
 st.session_state.monitor_interval = monitor_minutes
@@ -738,6 +788,8 @@ if st.session_state.spam_events:
     st.dataframe(events_df.iloc[::-1], hide_index=True, use_container_width=True)
     cols = st.columns(3)
     for col, field in zip(cols, ['Account', 'Domain', 'IP']):
+    cols = st.columns(2)
+    for col, field in zip(cols, ['Account', 'IP']):
         with col:
             st.write(f'Moves by {field}')
             st.dataframe(events_df.groupby(field, dropna=False).size().reset_index(name='Moves'), hide_index=True, use_container_width=True)
@@ -794,6 +846,7 @@ else:
 # ---------- TOP: Identifier table ----------
 st.subheader(f"🔎 Identifier Consensus (≥ {required_accounts_count} accounts)")
 st.caption("Status reflects the last successful monitoring check. Total - IP counts covers all selected deliveries.")
+st.caption("Status reflects the last successful check. Move time is measured from first observed Inbox check to detection.")
 
 identifier_rows = []
 for identifier, matching_rows in identifier_groups.items():
@@ -814,8 +867,10 @@ for identifier, matching_rows in identifier_groups.items():
     row = {"Domain": latest["Domain"], "From": latest["From"], "Subject": latest["Subject"],
            "Identifier": identifier, "Time (IST)": latest["Date"], "Total - IP counts": counts,
            "IP breakdown": ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-",
+           "Identifier": identifier, "Time (IST)": latest["Date"],
            "is_new": any(item.get("is_new", False) for item in selected)}
     statuses = Counter()
+    inbox_ips = []
     for em in valid_emails:
         item = latest_by_account.get(em)
         if item is None:
@@ -830,12 +885,27 @@ for identifier, matching_rows in identifier_groups.items():
         row[em.split('@')[0]] = f"{label} / {ip if ip and ip != '-' else 'No IP'}"
     row["Inbox"] = statuses["inbox"]
     row["Spam"] = statuses["spam"]
+        ip_label = ip if ip and ip != '-' else 'No IP'
+        if status == 'inbox':
+            row[em.split('@')[0]] = ip_label
+            if ip and ip != '-':
+                inbox_ips.append(ip)
+        elif status == 'spam':
+            row[em.split('@')[0]] = f"Moved to Spam / {ip_label} / observed {state.get('observed_minutes', '?')} min"
+        elif status in ('missing', 'other'):
+            row[em.split('@')[0]] = '✕'
+        else:
+            row[em.split('@')[0]] = f"Not checked / {ip_label}"
+    ip_counts = Counter(inbox_ips)
+    row["Total - IP counts"] = " - ".join(map(str, [statuses["inbox"]] + [count for _, count in ip_counts.most_common()]))
+    row["IP breakdown"] = ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-"
     identifier_rows.append((latest.get("Date_dt") if pd.notna(latest.get("Date_dt")) else None, row))
 
 identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[0] is not None, x[0] or datetime.datetime.min), reverse=True)]
 if identifier_rows_sorted:
     identifier_df = pd.DataFrame(identifier_rows_sorted)
     display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "IP breakdown", "Inbox", "Spam"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
+    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "IP breakdown"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
     identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
     identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
     st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
