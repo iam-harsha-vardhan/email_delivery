@@ -33,9 +33,10 @@ def get_empty_mailbox_structure():
     return {
         "last_uid": None,
         "df": pd.DataFrame(columns=[
-            "UID", "Domain", "Subject", "From", "Message-ID", "Date", "Date_dt", "Blast/Sub ID", "Type", "IP", "SPF", "DKIM", "DMARC", "is_new"
+            "UID", "Domain", "Subject", "From", "Message-ID", "Date", "Date_dt",
+            "Blast/Sub ID", "Type", "IP", "SPF", "DKIM", "DMARC", "is_new"
         ]),
-        "uid_date_cache": {} 
+        "uid_date_cache": {}
     }
 
 def apply_default_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -46,32 +47,37 @@ def apply_default_index(df: pd.DataFrame) -> pd.DataFrame:
 
 # ---------- Utilities ----------
 def decode_mime_words(s):
-    if not s: return ""
-    decoded = ''
+    if not s:
+        return ""
+    decoded = ""
     for word, enc in decode_header(s):
         if isinstance(word, bytes):
             try:
-                decoded += word.decode(enc or 'utf-8', errors='ignore')
+                decoded += word.decode(enc or "utf-8", errors="ignore")
             except Exception:
-                decoded += word.decode('utf-8', errors='ignore')
+                decoded += word.decode("utf-8", errors="ignore")
         else:
             decoded += word
     return decoded.strip()
 
 def extract_domain_from_address(address):
-    if not address: return "-"
+    if not address:
+        return "-"
     m = re.search(r'@([\w\.-]+)', address)
     return m.group(1).lower() if m else "-"
 
 def extract_auth_results_from_headers(msg):
     auth = msg.get("Authentication-Results", "") or " ".join(f"{h}: {v}" for h, v in msg.items())
-    spf = dkim = dmarc = 'neutral'
+    spf = dkim = dmarc = "neutral"
     m_spf = re.search(r'spf=(\w+)', auth, re.I)
     m_dkim = re.search(r'dkim=(\w+)', auth, re.I)
     m_dmarc = re.search(r'dmarc=(\w+)', auth, re.I)
-    if m_spf: spf = m_spf.group(1).lower()
-    if m_dkim: dkim = m_dkim.group(1).lower()
-    if m_dmarc: dmarc = m_dmarc.group(1).lower()
+    if m_spf:
+        spf = m_spf.group(1).lower()
+    if m_dkim:
+        dkim = m_dkim.group(1).lower()
+    if m_dmarc:
+        dmarc = m_dmarc.group(1).lower()
     return spf, dkim, dmarc
 
 def validate_ip(candidate):
@@ -128,33 +134,34 @@ def extract_sending_ip(msg):
 
 # Sub-ID extraction
 ID_RE = re.compile(
-r'\b(GRM-[A-Za-z0-9.\-]+|GMFP-[A-Za-z0-9.\-]+|GTC-[A-Za-z0-9.\-]+|GRTC-[A-Za-z0-9.\-]+)\b',
-re.I
+    r'\b(GRM-[A-Za-z0-9.\-]+|GMFP-[A-Za-z0-9.\-]+|GTC-[A-Za-z0-9.\-]+|GRTC-[A-Za-z0-9.\-]+)\b',
+    re.I
 )
 
 def map_id_to_type(sub_id):
-    if not sub_id: return "-"
+    if not sub_id:
+        return "-"
     lid = sub_id.lower()
-    if lid.startswith('grm'): return 'FPR'
-    if lid.startswith('gmfp'): return 'FP'
-    if lid.startswith('gtc'): return 'FPTC'
-    if lid.startswith('grtc'): return 'FPRTC'
+    if lid.startswith("grm"):
+        return "FPR"
+    if lid.startswith("gmfp"):
+        return "FP"
+    if lid.startswith("gtc"):
+        return "FPTC"
+    if lid.startswith("grtc"):
+        return "FPRTC"
     return "-"
 
-
 BLAST_ID_RE = re.compile(r'^[0-9][A-Za-z0-9]{11}$')
-
 
 def is_valid_blast_id(value):
     return bool(value and BLAST_ID_RE.fullmatch(value.strip()))
 
-
 def get_message_id_local_part(message_id):
     if not message_id:
-        return ''
-    value = message_id.strip().strip('<>')
-    return value.rsplit('@', 1)[0] if '@' in value else value
-
+        return ""
+    value = message_id.strip().strip("<>")
+    return value.rsplit("@", 1)[0] if "@" in value else value
 
 def split_message_id_candidates(local_part):
     if not local_part:
@@ -162,7 +169,6 @@ def split_message_id_candidates(local_part):
     parts = [local_part]
     parts.extend(re.split(r'[_:|;,<>\s]+', local_part))
     return list(dict.fromkeys(p.strip() for p in parts if p and p.strip()))
-
 
 def find_blast_ids_in_text(text):
     if not text:
@@ -177,10 +183,30 @@ def find_blast_ids_in_text(text):
         found.append(clean.lower())
     return found
 
+def try_base64_variants(s):
+    if not s or len(s) < 4:
+        return None
+    s = s.strip()
+    if s.startswith("<") and s.endswith(">"):
+        s = s[1:-1]
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        for pad in range(0, 4):
+            try:
+                cand = s + ("=" * pad)
+                decoded = decoder(cand)
+                try:
+                    text = decoded.decode("utf-8", errors="ignore")
+                except Exception:
+                    continue
+                if text and text.strip():
+                    return text
+            except Exception:
+                continue
+    return None
 
 def extract_blast_id(message_id):
     if not message_id:
-        return '-'
+        return "-"
     found = []
 
     def add(value):
@@ -197,7 +223,7 @@ def extract_blast_id(message_id):
 
     local_part = get_message_id_local_part(message_id)
     if not local_part:
-        return '-'
+        return "-"
 
     add(local_part)
 
@@ -214,34 +240,17 @@ def extract_blast_id(message_id):
                 if nested_decoded:
                     add(nested_decoded)
 
-    return ', '.join(found) if found else '-'
-
-def try_base64_variants(s):
-    if not s or len(s) < 4: return None
-    s = s.strip()
-    if s.startswith('<') and s.endswith('>'): s = s[1:-1]
-    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-        for pad in range(0,4):
-            try:
-                cand = s + ('=' * pad)
-                decoded = decoder(cand)
-                try:
-                    text = decoded.decode('utf-8', errors='ignore')
-                except Exception:
-                    continue
-                if text and text.strip():
-                    return text
-            except Exception:
-                continue
-    return None
+    return ", ".join(found) if found else "-"
 
 def find_subid_in_text(txt):
-    if not txt: return None
+    if not txt:
+        return None
     m = ID_RE.search(txt)
     return m.group(1) if m else None
 
 def format_date_to_ist_string(raw_date):
-    if not raw_date: return "-", None
+    if not raw_date:
+        return "-", None
     try:
         dt = parsedate_to_datetime(raw_date)
     except Exception:
@@ -262,62 +271,75 @@ def extract_subid_from_msg(msg):
     prefixes = ("GRM-", "GMFP-", "GTC-", "GRTC-")
 
     if msg_id_raw:
-
-        # split all possible separators
-        tokens = re.split(r'[_:|;,<>\s@]+', msg_id_raw.strip('<>'))
-
+        tokens = re.split(r'[_:|;,<>\s@]+', msg_id_raw.strip("<>"))
         for token in tokens:
-
             if not token or len(token) < 6:
                 continue
-
-            # direct plain token
             if token.upper().startswith(prefixes):
                 return token.strip(), map_id_to_type(token.strip())
-
-            # decode token only
             decoded = try_base64_variants(token)
-
             if decoded:
                 decoded = decoded.strip()
-
-                # exact decoded token
                 if decoded.upper().startswith(prefixes):
                     return decoded, map_id_to_type(decoded)
-
-                # fallback regex inside token
                 m = find_subid_in_text(decoded)
                 if m:
                     return m, map_id_to_type(m)
 
-    # fallback headers
     headers_str = " ".join(f"{h}:{v}" for h, v in msg.items())
-
     m = find_subid_in_text(headers_str)
-
     if m:
         return m, map_id_to_type(m)
 
     return None, "-"
 
+def parse_message_header_bytes(uid_str, hdr_bytes):
+    msg = email.message_from_bytes(hdr_bytes)
+    subject = decode_mime_words(msg.get("Subject", "No Subject"))
+    from_h = decode_mime_words(msg.get("From", "-"))
+    domain = extract_domain_from_address(from_h)
+    spf, dkim, dmarc = extract_auth_results_from_headers(msg)
+    sub_id, id_type = extract_subid_from_msg(msg)
+    message_id = decode_mime_words(msg.get("Message-ID", ""))
+    blast_id = extract_blast_id(message_id)
+    sending_ip = extract_sending_ip(msg)
+    raw_date = msg.get("Date", "")
+    formatted, dt = format_date_to_ist_string(raw_date)
+    return {
+        "UID": uid_str,
+        "Domain": domain,
+        "Subject": subject,
+        "From": from_h,
+        "Message-ID": message_id,
+        "Date": formatted,
+        "Date_dt": dt,
+        "Blast/Sub ID": (sub_id if sub_id else (blast_id if blast_id != "-" else "-")),
+        "Type": id_type,
+        "IP": sending_ip,
+        "SPF": spf,
+        "DKIM": dkim,
+        "DMARC": dmarc
+    }
+
 def parse_fetch_parts_for_uid_and_date(fetch_response_parts) -> List[tuple]:
     results = []
     for part in fetch_response_parts:
-        if not isinstance(part, tuple): continue
+        if not isinstance(part, tuple):
+            continue
         header_bytes, body_bytes = part[0], part[1]
         try:
-            meta = header_bytes.decode('utf-8', errors='ignore')
+            meta = header_bytes.decode("utf-8", errors="ignore")
         except Exception:
             try:
                 meta = str(header_bytes)
             except Exception:
-                meta = ''
+                meta = ""
         uid_match = re.search(r'UID\s+(\d+)', meta)
         uid_str = uid_match.group(1) if uid_match else None
         raw_date = ""
         if body_bytes:
             try:
-                body_text = body_bytes.decode('utf-8', errors='ignore')
+                body_text = body_bytes.decode("utf-8", errors="ignore")
             except Exception:
                 body_text = str(body_bytes)
             m = re.search(r'Date:\s*(.+)', body_text, flags=re.I)
@@ -328,7 +350,10 @@ def parse_fetch_parts_for_uid_and_date(fetch_response_parts) -> List[tuple]:
     return results
 
 # ---------- Core fetch function (Optimized for O(1) Incremental & Limits) ----------
-def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='incremental', fetch_n=None, fetch_unit='emails', uid_scan_limit=UID_SCAN_LIMIT, chunk_size=CHUNK_SIZE):
+def fetch_inbox_emails_single(
+    email_addr, password, last_uid=None, fetch_type="incremental",
+    fetch_n=None, fetch_unit="emails", uid_scan_limit=UID_SCAN_LIMIT, chunk_size=CHUNK_SIZE
+):
     results = []
     new_last_uid = last_uid
     try:
@@ -339,49 +364,50 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
         imap.select("inbox")
 
         uids = []
-        
+
         # O(1) Fetch utilizing UID limits
-        if fetch_type == 'incremental' and last_uid is not None:
+        if fetch_type == "incremental" and last_uid is not None:
             next_uid = int(last_uid) + 1
-            status, data = imap.uid('search', None, f'UID {next_uid}:*')
-            if status == 'OK' and data and data[0]:
+            status, data = imap.uid("search", None, f"UID {next_uid}:*")
+            if status == "OK" and data and data[0]:
                 raw_uids = data[0].split()
-                # Ensure IMAP doesn't return the highest UID if sequence is out of bounds
                 uids = [u for u in raw_uids if int(u.decode()) >= next_uid]
-                
-        elif fetch_unit == 'emails' and fetch_n:
-            status, data = imap.uid('search', None, 'ALL')
-            if status == 'OK' and data and data[0]:
+
+        elif fetch_unit == "emails" and fetch_n:
+            status, data = imap.uid("search", None, "ALL")
+            if status == "OK" and data and data[0]:
                 all_uids = data[0].split()
                 uids = all_uids[-int(fetch_n):]
-                
-        elif fetch_unit in ('hours','minutes') and fetch_n:
+
+        elif fetch_unit in ("hours", "minutes") and fetch_n:
             ist = pytz.timezone("Asia/Kolkata")
             now_ist = datetime.datetime.now(ist).replace(tzinfo=None)
-            if fetch_unit == 'hours':
+            if fetch_unit == "hours":
                 cutoff = now_ist - datetime.timedelta(hours=int(fetch_n))
             else:
                 cutoff = now_ist - datetime.timedelta(minutes=int(fetch_n))
 
-            status, data = imap.uid('search', None, 'ALL')
-            if status == 'OK' and data and data[0]:
+            status, data = imap.uid("search", None, "ALL")
+            if status == "OK" and data and data[0]:
                 all_uids = data[0].split()
                 uids_to_check = all_uids[-uid_scan_limit:] if len(all_uids) > uid_scan_limit else all_uids
                 matched_uids = []
                 for i in range(0, len(uids_to_check), chunk_size):
-                    chunk = uids_to_check[i:i+chunk_size]
-                    uid_seq = b','.join(chunk)
+                    chunk = uids_to_check[i:i + chunk_size]
+                    uid_seq = b",".join(chunk)
                     try:
-                        res, fdata = imap.uid('fetch', uid_seq, '(BODY.PEEK[HEADER.FIELDS (DATE)])')
+                        res, fdata = imap.uid("fetch", uid_seq, "(BODY.PEEK[HEADER.FIELDS (DATE)])")
                     except Exception:
                         for u in chunk:
                             try:
                                 uid_str = u.decode()
-                                r, md = imap.uid('fetch', uid_str, '(BODY.PEEK[HEADER.FIELDS (DATE)])')
-                                if r != 'OK' or not md: continue
+                                r, md = imap.uid("fetch", uid_str, "(BODY.PEEK[HEADER.FIELDS (DATE)])")
+                                if r != "OK" or not md:
+                                    continue
                                 parsed = parse_fetch_parts_for_uid_and_date(md)
                                 for (uid_s, raw_date) in parsed:
-                                    if not raw_date: continue
+                                    if not raw_date:
+                                        continue
                                     _, dt = format_date_to_ist_string(raw_date)
                                     if dt and dt >= cutoff:
                                         matched_uids.append(uid_s.encode())
@@ -391,7 +417,8 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
 
                     parsed = parse_fetch_parts_for_uid_and_date(fdata)
                     for uid_str, raw_date in parsed:
-                        if not raw_date: continue
+                        if not raw_date:
+                            continue
                         _, dt = format_date_to_ist_string(raw_date)
                         if dt and dt >= cutoff:
                             matched_uids.append(uid_str.encode())
@@ -399,8 +426,8 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
         else:
             ist = pytz.timezone("Asia/Kolkata")
             today_ist = datetime.datetime.now(ist).strftime("%d-%b-%Y")
-            status, data = imap.uid('search', None, f'(SINCE "{today_ist}")')
-            if status == 'OK' and data and data[0]:
+            status, data = imap.uid("search", None, f'(SINCE "{today_ist}")')
+            if status == "OK" and data and data[0]:
                 uids = data[0].split()
 
         if not uids:
@@ -408,36 +435,19 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
             return pd.DataFrame(results), new_last_uid
 
         # Batch-fetch matched uids
-        fetch_uid_bytes = uids
-        for i in range(0, len(fetch_uid_bytes), chunk_size):
-            chunk = fetch_uid_bytes[i:i+chunk_size]
-            uid_seq = b','.join(chunk)
+        for i in range(0, len(uids), chunk_size):
+            chunk = uids[i:i + chunk_size]
+            uid_seq = b",".join(chunk)
             try:
-                res, fdata = imap.uid('fetch', uid_seq, '(BODY.PEEK[HEADER])')
+                res, fdata = imap.uid("fetch", uid_seq, "(BODY.PEEK[HEADER])")
             except Exception:
                 for u in chunk:
                     try:
                         uid_s = u.decode()
-                        r2, md2 = imap.uid('fetch', uid_s, '(BODY.PEEK[HEADER])')
-                        if r2 != 'OK' or not md2 or not isinstance(md2[0], tuple): continue
-                        msg = email.message_from_bytes(md2[0][1])
-                        subject = decode_mime_words(msg.get("Subject","No Subject"))
-                        from_h = decode_mime_words(msg.get("From","-"))
-                        domain = extract_domain_from_address(from_h)
-                        spf, dkim, dmarc = extract_auth_results_from_headers(msg)
-                        sub_id, id_type = extract_subid_from_msg(msg)
-                        message_id = decode_mime_words(msg.get("Message-ID", ""))
-                        blast_id = extract_blast_id(message_id)
-                        raw_date = msg.get("Date", "")
-                        formatted, dt = format_date_to_ist_string(raw_date)
-                        results.append({
-                            "UID": uid_s,
-                            "Domain": domain, "Subject": subject, "From": from_h,
-                            "Message-ID": message_id,
-                            "Date": formatted, "Date_dt": dt,
-                            "Blast/Sub ID": (sub_id if sub_id else (blast_id if blast_id != "-" else "-")), "Type": id_type,
-                            "IP": extract_sending_ip(msg), "SPF": spf, "DKIM": dkim, "DMARC": dmarc
-                        })
+                        r2, md2 = imap.uid("fetch", uid_s, "(BODY.PEEK[HEADER])")
+                        if r2 != "OK" or not md2 or not isinstance(md2[0], tuple):
+                            continue
+                        results.append(parse_message_header_bytes(uid_s, md2[0][1]))
                         if new_last_uid is None or (uid_s.isdigit() and int(uid_s) > int(new_last_uid)):
                             new_last_uid = uid_s
                     except Exception:
@@ -445,47 +455,28 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
                 continue
 
             for part in fdata:
-                if not isinstance(part, tuple): continue
-                hdr_bytes = part[1]
-                try:
-                    msg = email.message_from_bytes(hdr_bytes)
-                except Exception:
+                if not isinstance(part, tuple):
                     continue
                 uid_found = None
                 try:
-                    meta = part[0].decode('utf-8', errors='ignore')
+                    meta = part[0].decode("utf-8", errors="ignore")
                     m = re.search(r'UID\s+(\d+)', meta)
-                    if m: uid_found = m.group(1)
+                    if m:
+                        uid_found = m.group(1)
                 except Exception:
                     uid_found = None
-                    
-                subject = decode_mime_words(msg.get("Subject", "No Subject"))
-                from_h = decode_mime_words(msg.get("From", "-"))
-                domain = extract_domain_from_address(from_h)
-                spf, dkim, dmarc = extract_auth_results_from_headers(msg)
-                sub_id, id_type = extract_subid_from_msg(msg)
-                message_id = decode_mime_words(msg.get("Message-ID", ""))
-                blast_id = extract_blast_id(message_id)
-                raw_date = msg.get("Date", "")
-                formatted, dt = format_date_to_ist_string(raw_date)
-                uid_str = uid_found if uid_found else None
-                if uid_str is None: continue
-                
-                results.append({
-                    "UID": uid_str,
-                    "Domain": domain, "Subject": subject, "From": from_h,
-                    "Message-ID": message_id,
-                    "Date": formatted, "Date_dt": dt,
-                    "Blast/Sub ID": (sub_id if sub_id else (blast_id if blast_id != "-" else "-")), "Type": id_type,
-                    "IP": extract_sending_ip(msg), "SPF": spf, "DKIM": dkim, "DMARC": dmarc
-                })
-                if new_last_uid is None or (uid_str.isdigit() and int(uid_str) > int(new_last_uid)):
-                    new_last_uid = uid_str
+                if uid_found is None:
+                    continue
+                try:
+                    results.append(parse_message_header_bytes(uid_found, part[1]))
+                except Exception:
+                    continue
+                if new_last_uid is None or (uid_found.isdigit() and int(uid_found) > int(new_last_uid)):
+                    new_last_uid = uid_found
 
         imap.logout()
 
     except Exception as e:
-        # Pass exception back to the worker to handle thread-safely
         raise Exception(f"IMAP Error: {e}")
 
     df = pd.DataFrame(results)
@@ -493,12 +484,12 @@ def fetch_inbox_emails_single(email_addr, password, last_uid=None, fetch_type='i
 
 # ---------- Styling ----------
 def highlight_new_rows(row):
-    return ['background-color: #90EE90'] * len(row) if row.get("is_new", False) else [''] * len(row)
+    return ["background-color: #90EE90"] * len(row) if row.get("is_new", False) else [""] * len(row)
 
 def highlight_presence_row(row):
     try:
         if str(row.get("Auth", "")).lower() != "pass":
-            style = 'background-color: rgba(255, 0, 0, 0.15)'
+            style = "background-color: rgba(255, 0, 0, 0.15)"
             return [style] * len(row)
     except Exception:
         pass
@@ -512,14 +503,21 @@ column_config = {
     "Email": st.column_config.TextColumn("Email", width="medium", required=True),
     "Password": st.column_config.TextColumn("App Password", width="medium", required=True),
 }
-edited_df = st.data_editor(st.session_state.creds_df, num_rows="dynamic", column_config=column_config, key="editor", use_container_width=True, hide_index=False)
+edited_df = st.data_editor(
+    st.session_state.creds_df,
+    num_rows="dynamic",
+    column_config=column_config,
+    key="editor",
+    use_container_width=True,
+    hide_index=False
+)
 st.session_state.creds_df = edited_df
 
 # ---------- Thread-Safe Fetch Worker ----------
 def fetch_worker(email_addr, pwd, last_uid, fetch_type, fetch_n, fetch_unit):
     try:
         df, n_uid = fetch_inbox_emails_single(
-            email_addr, pwd, last_uid=last_uid, 
+            email_addr, pwd, last_uid=last_uid,
             fetch_type=fetch_type, fetch_n=fetch_n, fetch_unit=fetch_unit,
             uid_scan_limit=UID_SCAN_LIMIT, chunk_size=CHUNK_SIZE
         )
@@ -528,9 +526,9 @@ def fetch_worker(email_addr, pwd, last_uid, fetch_type, fetch_n, fetch_unit):
         return email_addr, pd.DataFrame(), last_uid, str(e)
 
 # ---------- Exposed process_fetch (Parallelized) ----------
-def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
+def process_fetch(fetch_type, fetch_n=None, fetch_unit="emails"):
     any_run = False
-    
+
     # 1. Strip 'is_new' status globally before kicking off fresh fetch
     for email_addr, mailbox in st.session_state.mailbox_data.items():
         if "is_new" in mailbox["df"].columns:
@@ -538,18 +536,18 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
 
     futures = []
     errors = []
-    
+
     # 2. Spawn concurrent fetch threads
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        for i, r in st.session_state.creds_df.iterrows():
-            email_addr = r.get("Email","").strip()
-            pwd = r.get("Password","").strip()
+        for _, r in st.session_state.creds_df.iterrows():
+            email_addr = str(r.get("Email", "") or "").strip()
+            pwd = str(r.get("Password", "") or "").strip()
             if not email_addr or not pwd:
                 continue
-                
+
             if email_addr not in st.session_state.mailbox_data:
                 st.session_state.mailbox_data[email_addr] = get_empty_mailbox_structure()
-                
+
             mailbox = st.session_state.mailbox_data[email_addr]
             futures.append(executor.submit(
                 fetch_worker, email_addr, pwd, mailbox.get("last_uid"), fetch_type, fetch_n, fetch_unit
@@ -562,9 +560,11 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
             errors.append(f"{email_addr}: {err}")
         elif df_new is not None and not df_new.empty:
             any_run = True
-            df_new["is_new"] = True # Only this exact batch gets marked as new
+            df_new["is_new"] = True
             mailbox = st.session_state.mailbox_data[email_addr]
-            mailbox["df"] = pd.concat([mailbox["df"], df_new], ignore_index=True).drop_duplicates(subset=["UID"], keep='last')
+            mailbox["df"] = pd.concat([mailbox["df"], df_new], ignore_index=True).drop_duplicates(
+                subset=["UID"], keep="last"
+            )
             mailbox["last_uid"] = new_uid
 
     if errors:
@@ -575,27 +575,38 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
 
 # ---------- One-line control bar ----------
 st.markdown("---")
-col_f1, col_f2, col_f3, col_f4 = st.columns([1.2, 1.2, 2.5, 1.2])
+col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1.2, 1.2, 2.2, 1.5, 1.0])
 
 with col_f1:
     if st.button("🔄 Fetch New (incremental)"):
-        ok = process_fetch('incremental')
+        ok = process_fetch("incremental")
         st.success("Fetched incremental emails." if ok else "No new emails found.")
 
 with col_f2:
     fetch_n = st.number_input("N", min_value=1, value=100, step=1, label_visibility="collapsed", key="compact_fetch_n2")
     fetch_unit = st.selectbox("Unit", ["emails", "hours", "minutes"], index=2, label_visibility="collapsed", key="compact_unit2")
     if st.button("📥 Fetch Last N"):
-        ok = process_fetch('last_n', fetch_n=fetch_n, fetch_unit=fetch_unit)
+        ok = process_fetch("last_n", fetch_n=fetch_n, fetch_unit=fetch_unit)
         st.success(f"Fetched last {fetch_n} {fetch_unit}." if ok else "No new emails found.")
 
 with col_f3:
-    non_empty = [r for _, r in st.session_state.creds_df.iterrows() if r.get("Email","").strip()]
+    non_empty = [r for _, r in st.session_state.creds_df.iterrows() if str(r.get("Email", "") or "").strip()]
     avail = max(1, len(non_empty))
-    default_n = 4 if avail >=4 else avail
-    required_accounts_count = st.number_input("Require Sub-ID presence in at least N accounts", min_value=1, max_value=avail, value=default_n, step=1, key="req_n")
+    default_n = 4 if avail >= 4 else avail
+    required_accounts_count = st.number_input(
+        "Require Sub-ID/Blast-ID presence in at least N accounts",
+        min_value=1, max_value=avail, value=default_n, step=1, key="req_n"
+    )
 
 with col_f4:
+    ip_analysis_mode = st.toggle(
+        "🔍 IP-Level Analysis",
+        value=False,
+        key="ip_analysis_mode",
+        help="OFF: Clean ✅ / ❌ view. ON: Show delivered IP per account, IP counts per mail, and Domain/IP diagnostics."
+    )
+
+with col_f5:
     if st.button("🗑️ Clear All"):
         st.session_state.mailbox_data = {}
         st.success("Cleared all fetched emails.")
@@ -603,33 +614,83 @@ with col_f4:
 
 st.markdown("---")
 
-# ---------- Build presence & asset maps ----------
-valid_emails = list(dict.fromkeys(r["Email"] for _, r in st.session_state.creds_df.iterrows() if r["Email"] in st.session_state.mailbox_data))
+# ---------- Counts ----------
+st.markdown("### 📊 Email Counts per Account")
+if not st.session_state.mailbox_data:
+    st.write("No data fetched yet.")
+else:
+    active_emails = list(st.session_state.mailbox_data.keys())
+    if active_emails:
+        cols = st.columns(len(active_emails))
+        for i, em in enumerate(active_emails):
+            mailbox = st.session_state.mailbox_data[em]
+            total = len(mailbox["df"])
+            newc = int(mailbox["df"]["is_new"].sum()) if "is_new" in mailbox["df"].columns else 0
+            with cols[i]:
+                st.metric(label=em.split("@")[0], value=total, delta=f"{newc} New" if newc > 0 else None)
 
-asset_map = {} 
+st.markdown("---")
+
+# ---------- Build Blast/Sub ID grouped map ----------
+valid_emails = [
+    str(r["Email"]).strip()
+    for _, r in st.session_state.creds_df.iterrows()
+    if str(r.get("Email", "") or "").strip() in st.session_state.mailbox_data
+]
+# Preserve unique order of valid accounts
+valid_emails = list(dict.fromkeys(valid_emails))
+
+mail_groups = {}
+all_flat_rows = []
 
 for email_addr in valid_emails:
     df_acc = st.session_state.mailbox_data[email_addr]["df"]
+    if df_acc.empty:
+        continue
     for _, row in df_acc.iterrows():
-        asset_key = (row.get("Domain","-"), row.get("From","-"), row.get("Subject","-"))
-        asset = asset_map.setdefault(asset_key, {"accounts": set(), "identifiers": set(), "rows": []})
-        asset["accounts"].add(email_addr)
-        sid = row.get("Blast/Sub ID","-")
-        if sid and sid != "-":
-            asset["identifiers"].add(sid)
-        asset["rows"].append({
+        sid = str(row.get("Blast/Sub ID", "-") or "-").strip()
+        domain = row.get("Domain", "-") or "-"
+        from_val = row.get("From", "-") or "-"
+        subject = row.get("Subject", "-") or "-"
+        ip_val = str(row.get("IP", "-") or "-").strip()
+        spf = str(row.get("SPF", "neutral") or "neutral").lower()
+        dkim = str(row.get("DKIM", "neutral") or "neutral").lower()
+        dmarc = str(row.get("DMARC", "neutral") or "neutral").lower()
+        auth_ok = (spf == "pass" and dkim == "pass" and dmarc == "pass")
+
+        # Treat identical Blast/Sub ID as the exact same mail sent across accounts
+        if sid != "-":
+            group_key = ("id", sid)
+            has_id = True
+        else:
+            group_key = ("fallback", domain, from_val, subject)
+            has_id = False
+
+        grp = mail_groups.setdefault(group_key, {
+            "has_id": has_id,
+            "identifier": sid,
+            "rows": []
+        })
+        entry = {
             "account": email_addr,
+            "Domain": domain,
+            "From": from_val,
+            "Subject": subject,
             "UID": row.get("UID"),
             "Message-ID": row.get("Message-ID"),
-            "Date": row.get("Date"),
+            "Date": row.get("Date") or "-",
             "Date_dt": row.get("Date_dt"),
-            "Blast/Sub ID": sid or "-",
-            "IP": row.get("IP", "-"),
-            "SPF": row.get("SPF"),
-            "DKIM": row.get("DKIM"),
-            "DMARC": row.get("DMARC"),
-            "is_new": bool(row.get("is_new", False))
-        })
+            "Blast/Sub ID": sid,
+            "IP": ip_val,
+            "SPF": spf,
+            "DKIM": dkim,
+            "DMARC": dmarc,
+            "auth_ok": auth_ok,
+            "is_new": bool(row.get("is_new", False)),
+            "group_key": group_key
+        }
+        grp["rows"].append(entry)
+        all_flat_rows.append(entry)
 
 
 def get_identifier_column_name(df):
@@ -649,7 +710,6 @@ def get_identifier_column_name(df):
     return "Blast/Sub ID"
 
 
-# Determine visible identifier label from the current fetched dataset.
 identifier_frames = []
 for em in valid_emails:
     df_tmp = st.session_state.mailbox_data[em]["df"]
@@ -662,89 +722,159 @@ if identifier_frames:
 else:
     identifier_column_name = "Blast/Sub ID"
 
-# ---------- TOP: Identifier table ----------
-st.subheader(f"🔎 Identifier Consensus (≥ {required_accounts_count} accounts)")
 
-identifier_rows = []
-for (domain, from_val, subject), info in asset_map.items():
-    if len(info["accounts"]) < required_accounts_count:
+def summarize_group(grp, active_accounts, ip_mode: bool):
+    rows_list = grp["rows"]
+    # Pick representative Domain / From / Subject from the newest message in the group
+    latest_entry = max(
+        rows_list,
+        key=lambda r: (r["Date_dt"] is not None, r["Date_dt"] or datetime.datetime.min)
+    )
+    latest_dt = latest_entry["Date_dt"]
+    latest_str = latest_entry["Date"]
+    domain = latest_entry["Domain"]
+    from_val = latest_entry["From"]
+    subject = latest_entry["Subject"]
+
+    accounts_present = {r["account"] for r in rows_list}
+    all_auth_pass = all(r["auth_ok"] for r in rows_list)
+    any_new = any(r["is_new"] for r in rows_list)
+
+    # IP counts across all deliveries of this mail
+    valid_ips = [r["IP"] for r in rows_list if r["IP"] and r["IP"] != "-"]
+    ip_counter = Counter(valid_ips)
+    unique_ip_count = len(ip_counter)
+    ip_breakdown = ", ".join(f"{ip} ({cnt})" for ip, cnt in ip_counter.most_common()) if ip_counter else "-"
+    delivered_str = f"{len(accounts_present)}/{len(active_accounts)}"
+
+    # Per-account display cell
+    per_acc_cells = {}
+    for em in active_accounts:
+        acc_label = em.split("@")[0]
+        acc_rows = [r for r in rows_list if r["account"] == em]
+        if not acc_rows:
+            per_acc_cells[acc_label] = "❌"
+        elif not ip_mode:
+            per_acc_cells[acc_label] = "✅"
+        else:
+            acc_ips = list(dict.fromkeys(r["IP"] for r in acc_rows if r["IP"] and r["IP"] != "-"))
+            per_acc_cells[acc_label] = ", ".join(acc_ips) if acc_ips else "✅ (No IP)"
+
+    return {
+        "Domain": domain,
+        "From": from_val,
+        "Subject": subject,
+        "Identifier": grp["identifier"],
+        "Time (IST)": latest_str,
+        "Date_dt": latest_dt,
+        "Delivered": delivered_str,
+        "Unique IPs": unique_ip_count,
+        "IP Breakdown": ip_breakdown,
+        "accounts_present_count": len(accounts_present),
+        "all_auth_pass": all_auth_pass,
+        "Auth": "Pass" if all_auth_pass else "Fail",
+        "is_new": any_new,
+        "per_acc_cells": per_acc_cells
+    }
+
+
+per_acc_cols = [e.split("@")[0] for e in valid_emails]
+
+# ---------- TOP: Identifier Consensus table ----------
+mode_badge = "IP-Level View" if ip_analysis_mode else "Standard View"
+st.subheader(f"🔎 Identifier Consensus (≥ {required_accounts_count} accounts) — {mode_badge}")
+
+consensus_items = []
+for gkey, grp in mail_groups.items():
+    if not grp["has_id"]:
         continue
-    for identifier in sorted(list(info["identifiers"])):
-        matching_rows = [r for r in info["rows"] if (r.get("Blast/Sub ID") or "-") == identifier]
-        latest_by_account = {}
-        for r in matching_rows:
-            previous = latest_by_account.get(r["account"])
-            if previous is None or int(r["UID"]) > int(previous["UID"]):
-                latest_by_account[r["account"]] = r
-        identifier_rows_for_asset = list(latest_by_account.values())
-        identifier_accounts = {r["account"] for r in identifier_rows_for_asset}
-        if len(identifier_accounts) < required_accounts_count:
-            continue
+    summary = summarize_group(grp, valid_emails, ip_analysis_mode)
+    if summary["accounts_present_count"] < required_accounts_count:
+        continue
+    if not summary["all_auth_pass"]:
+        continue
 
-        all_auth_pass = True
-        for r in identifier_rows_for_asset:
-            if not (str(r.get("SPF","")).lower() == "pass" and str(r.get("DKIM","")).lower() == "pass" and str(r.get("DMARC","")).lower() == "pass"):
-                all_auth_pass = False
-                break
-        if not all_auth_pass:
-            continue
+    row = {
+        "Domain": summary["Domain"],
+        "From": summary["From"],
+        "Subject": summary["Subject"],
+        identifier_column_name: summary["Identifier"],
+        "Time (IST)": summary["Time (IST)"],
+        "Delivered": summary["Delivered"],
+        "Unique IPs": summary["Unique IPs"],
+        "IP Breakdown": summary["IP Breakdown"],
+        "is_new": summary["is_new"]
+    }
+    row.update(summary["per_acc_cells"])
+    consensus_items.append((summary["Date_dt"], row))
 
-        latest_dt = None
-        latest_str = "-"
-        any_new = False
-        for r in identifier_rows_for_asset:
-            dt = r.get("Date_dt")
-            if dt is not None and (latest_dt is None or dt > latest_dt):
-                latest_dt = dt
-                latest_str = r.get("Date") or latest_str
-            if r.get("is_new", False):
-                any_new = True
+consensus_sorted = [
+    r for _, r in sorted(
+        consensus_items,
+        key=lambda x: (x[0] is not None, x[0] or datetime.datetime.min),
+        reverse=True
+    )
+]
 
-        ip_counts = Counter(r["IP"] for r in identifier_rows_for_asset if r["IP"] and r["IP"] != "-")
-        delivery_counts = " - ".join(map(str, [len(identifier_accounts)] + [count for _, count in ip_counts.most_common()]))
-        row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "Total - IP counts": delivery_counts, "is_new": any_new}
-        row["IP breakdown"] = ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-"
-        for em in valid_emails:
-            account_row = latest_by_account.get(em)
-            row[em.split('@')[0]] = (account_row["IP"] if account_row["IP"] and account_row["IP"] != "-" else "No IP") if account_row else "-"
-        identifier_rows.append((latest_dt, row))
-
-identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[0] is None, x[0]), reverse=True)]
-if identifier_rows_sorted:
-    identifier_df = pd.DataFrame(identifier_rows_sorted)
-    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "IP breakdown"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
-    identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
-    identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
-    st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
+if consensus_sorted:
+    consensus_df = pd.DataFrame(consensus_sorted)
+    if ip_analysis_mode:
+        display_cols = (
+            ["Domain", "From", "Subject", identifier_column_name, "Time (IST)", "Delivered", "Unique IPs", "IP Breakdown"]
+            + per_acc_cols + ["is_new"]
+        )
+    else:
+        display_cols = (
+            ["Domain", "From", "Subject", identifier_column_name, "Time (IST)"]
+            + per_acc_cols + ["is_new"]
+        )
+    consensus_df = apply_default_index(consensus_df.reindex(columns=display_cols, fill_value="-"))
+    st.dataframe(
+        consensus_df.style.apply(highlight_new_rows, axis=1),
+        hide_index=False,
+        column_config={"is_new": None},
+        use_container_width=True
+    )
 else:
     st.info(f"No identifiers that meet the threshold of {required_accounts_count} accounts with all auths passing.")
 
 st.markdown("---")
 
-# ---------- Counts ----------
-st.markdown("### 📊 Email Counts per Account")
-if not st.session_state.mailbox_data:
-    st.write("No data fetched yet.")
-else:
-    active_emails = list(st.session_state.mailbox_data.keys())
-    if active_emails:
-        cols = st.columns(len(active_emails))
-        for i, em in enumerate(active_emails):
-            mailbox = st.session_state.mailbox_data[em]
-            total = len(mailbox["df"])
-            newc = int(mailbox["df"]["is_new"].sum()) if "is_new" in mailbox["df"].columns else 0
-            with cols[i]:
-                st.metric(label=em.split('@')[0], value=total, delta=f"{newc} New" if newc>0 else None)
+# ---------- MIDDLE: Email Presence table (Grouped by Blast/Sub ID) ----------
+st.subheader(f"📋 Email Presence Table (Newest on Top) — {mode_badge}")
 
-st.markdown("---")
+presence_items = []
+for gkey, grp in mail_groups.items():
+    summary = summarize_group(grp, valid_emails, ip_analysis_mode)
+    row = {
+        "Domain": summary["Domain"],
+        "From": summary["From"],
+        "Subject": summary["Subject"],
+        identifier_column_name: summary["Identifier"],
+        "Time (IST)": summary["Time (IST)"],
+        "Delivered": summary["Delivered"],
+        "Unique IPs": summary["Unique IPs"],
+        "IP Breakdown": summary["IP Breakdown"],
+        "Auth": summary["Auth"],
+        "is_new": summary["is_new"]
+    }
+    row.update(summary["per_acc_cells"])
+    presence_items.append((summary["Date_dt"], row))
 
-# ---------- Raw per-account messages ----------
-with st.expander("Show Individual Raw Messages"):
-    for em in valid_emails:
-        mailbox = st.session_state.mailbox_data[em]
-        st.markdown(f"**{em}** — Stored: {len(mailbox['df'])}")
-        if not mailbox["df"].empty:
-            df_to_show = mailbox["df"].copy()
-            df_to_show['UID_int'] = pd.to_numeric(df_to_show['UID'], errors='coerce')
-            sorted_show = df_to_show.sort_values(by=["is_new","Date_dt","UID_int"], ascending=[False,False,False])
-            st.dataframe(apply_default_index(sorted_show.drop(columns=['UID_int'])).style.apply(highlight_new_rows, axis=1), hide_index=False, use_container_width=True)
+presence_sorted = [
+    r for _, r in sorted(
+        presence_items,
+        key=lambda x: (x[0] is not None, x[0] or datetime.datetime.min),
+        reverse=True
+    )
+]
+
+if presence_sorted:
+    presence_df = pd.DataFrame(presence_sorted)
+    if ip_analysis_mode:
+        display_cols = (
+            ["Domain", "From", "Subject", identifier_column_name, "Time (IST)", "Delivered", "Unique IPs", "IP Breakdown"]
+            + per_acc_cols + ["Auth", "is_new"]
+        )
+    else:
+        display_cols
