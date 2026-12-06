@@ -603,39 +603,14 @@ with col_f4:
 
 st.markdown("---")
 
-# ---------- Counts ----------
-st.markdown("### 📊 Email Counts per Account")
-if not st.session_state.mailbox_data:
-    st.write("No data fetched yet.")
-else:
-    active_emails = list(st.session_state.mailbox_data.keys())
-    if active_emails:
-        cols = st.columns(len(active_emails))
-        for i, em in enumerate(active_emails):
-            mailbox = st.session_state.mailbox_data[em]
-            total = len(mailbox["df"])
-            newc = int(mailbox["df"]["is_new"].sum()) if "is_new" in mailbox["df"].columns else 0
-            with cols[i]:
-                st.metric(label=em.split('@')[0], value=total, delta=f"{newc} New" if newc>0 else None)
-
-st.markdown("---")
-
 # ---------- Build presence & asset maps ----------
-all_keys = set()
-email_presence_map = {}
-new_email_keys = set()
 valid_emails = [r["Email"] for _, r in st.session_state.creds_df.iterrows() if r["Email"] in st.session_state.mailbox_data]
 
 asset_map = {} 
 
 for email_addr in valid_emails:
     df_acc = st.session_state.mailbox_data[email_addr]["df"]
-    keys = set()
     for _, row in df_acc.iterrows():
-        key = (row["Domain"], row["Subject"], row["From"], row["SPF"], row["DKIM"], row["DMARC"], row.get("Blast/Sub ID","-"))
-        keys.add(key)
-        if row.get("is_new", False):
-            new_email_keys.add(key)
         asset_key = (row.get("Domain","-"), row.get("From","-"), row.get("Subject","-"))
         asset = asset_map.setdefault(asset_key, {"accounts": set(), "identifiers": set(), "rows": []})
         asset["accounts"].add(email_addr)
@@ -655,8 +630,6 @@ for email_addr in valid_emails:
             "DMARC": row.get("DMARC"),
             "is_new": bool(row.get("is_new", False))
         })
-    email_presence_map[email_addr] = keys
-    all_keys.update(keys)
 
 
 def get_identifier_column_name(df):
@@ -724,12 +697,17 @@ for (domain, from_val, subject), info in asset_map.items():
         ip_counts = Counter(ip for _, ip in sorted({(r["account"], r["IP"]) for r in identifier_rows_for_asset if r["IP"] and r["IP"] != "-"}))
         delivery_counts = " - ".join(map(str, [len(identifier_accounts)] + [count for _, count in ip_counts.most_common()]))
         row = {"Domain": domain, "From": from_val, "Subject": subject, "Identifier": identifier, "Time (IST)": latest_str, "Total - IP counts": delivery_counts, "is_new": any_new}
+        row["IP breakdown"] = ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-"
+        for em in valid_emails:
+            account_rows = [r for r in identifier_rows_for_asset if r["account"] == em]
+            account_ips = list(dict.fromkeys(r["IP"] for r in account_rows if r["IP"] and r["IP"] != "-"))
+            row[em.split('@')[0]] = ", ".join(account_ips) if account_ips else ("No IP" if account_rows else "-")
         identifier_rows.append((latest_dt, row))
 
 identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[0] is None, x[0]), reverse=True)]
 if identifier_rows_sorted:
     identifier_df = pd.DataFrame(identifier_rows_sorted)
-    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "is_new"]
+    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "IP breakdown"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
     identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
     identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
     st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
@@ -738,69 +716,20 @@ else:
 
 st.markdown("---")
 
-# ---------- MIDDLE: Presence table ----------
-qualifying_identifiers = {}
-for (domain, from_val, subject), info in asset_map.items():
-    if len(info["accounts"]) < required_accounts_count:
-        continue
-    for identifier in info["identifiers"]:
-        identifier_rows_for_asset = [r for r in info["rows"] if (r.get("Blast/Sub ID") or "-") == identifier]
-        identifier_accounts = {r["account"] for r in identifier_rows_for_asset}
-        if len(identifier_accounts) >= required_accounts_count:
-            qualifying_identifiers.setdefault((domain, from_val, subject), []).append(identifier)
-
-rows = []
-if all_keys:
-    sorted_keys = sorted(list(all_keys), key=lambda k: (k not in new_email_keys, k[0], k[1]))
-    for (domain, subject, from_val, spf, dkim, dmarc, identifier) in sorted_keys:
-        latest_dt = None
-        latest_str = "-"
-        auth_pass_for_row = True
-        for em in valid_emails:
-            df_acc = st.session_state.mailbox_data[em]["df"]
-            matches = df_acc[
-                (df_acc["Domain"]==domain) & (df_acc["Subject"]==subject) & (df_acc["From"]==from_val) & (df_acc["Blast/Sub ID"]==identifier)
-            ]
-            for _, m in matches.iterrows():
-                dt = m.get("Date_dt")
-                if dt is not None and (latest_dt is None or dt > latest_dt):
-                    latest_dt = dt
-                    latest_str = m.get("Date") or latest_str
-                if not (str(m.get("SPF","")).lower() == "pass" and str(m.get("DKIM","")).lower() == "pass" and str(m.get("DMARC","")).lower() == "pass"):
-                    auth_pass_for_row = False
-
-        qual_key = (domain, from_val, subject)
-        qual_list = qualifying_identifiers.get(qual_key, [])
-        identifiers_cell = ", ".join(qual_list) if qual_list else "-"
-        matching_rows = [r for r in asset_map[qual_key]["rows"] if r["Blast/Sub ID"] == identifier]
-        ip_counts = Counter(ip for _, ip in sorted({(r["account"], r["IP"]) for r in matching_rows if r["IP"] and r["IP"] != "-"}))
-        row = {
-            "Domain": domain, "From": from_val, "Subject": subject, "Identifier (raw)": identifier,
-            "Time (IST)": latest_str, "Auth": "Pass" if auth_pass_for_row else "Fail",
-            "Identifiers (qualifying)": identifiers_cell,
-            "IP breakdown": ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-",
-            "is_new": (domain, subject, from_val, spf, dkim, dmarc, identifier) in new_email_keys,
-            "Date_dt_sort": latest_dt
-        }
-        for em in valid_emails:
-            row[em.split('@')[0]] = "✅" if (domain, subject, from_val, spf, dkim, dmarc, identifier) in email_presence_map[em] else "❌"
-        rows.append(row)
-    
-    presence_df = pd.DataFrame(rows)
-    if "Date_dt_sort" in presence_df.columns:
-        presence_df = presence_df.sort_values(by=["Date_dt_sort"], ascending=False, na_position='last', ignore_index=True)
-        
-with st.expander("📋 Email Presence Table (Newest on Top)"):
-    if all_keys:
-        if not presence_df.empty:
-            per_account_cols = [e.split('@')[0] for e in valid_emails]
-            display_cols = ["Domain","From","Subject",f"{identifier_column_name} (raw)","Time (IST)","IP breakdown"] + per_account_cols + [f"{identifier_column_name}s (qualifying)","Auth","is_new"]
-            presence_df = apply_default_index(presence_df.reindex(columns=display_cols, fill_value="-"))
-            st.dataframe(presence_df.style.apply(highlight_presence_row, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
-        else:
-            st.info("No presence rows to show.")
-    else:
-        st.info("No emails found in the active accounts.")
+# ---------- Counts ----------
+st.markdown("### 📊 Email Counts per Account")
+if not st.session_state.mailbox_data:
+    st.write("No data fetched yet.")
+else:
+    active_emails = list(st.session_state.mailbox_data.keys())
+    if active_emails:
+        cols = st.columns(len(active_emails))
+        for i, em in enumerate(active_emails):
+            mailbox = st.session_state.mailbox_data[em]
+            total = len(mailbox["df"])
+            newc = int(mailbox["df"]["is_new"].sum()) if "is_new" in mailbox["df"].columns else 0
+            with cols[i]:
+                st.metric(label=em.split('@')[0], value=total, delta=f"{newc} New" if newc>0 else None)
 
 st.markdown("---")
 
