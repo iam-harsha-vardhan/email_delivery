@@ -24,6 +24,30 @@ UID_SCAN_LIMIT = 2000  # how many recent UIDs to scan when using time windows
 CHUNK_SIZE = 200       # how many UIDs to fetch per IMAP UID FETCH call
 CHECKPOINTS = (600, 1800, 3600, 7200)
 
+def detection_period(elapsed, checkpoint=None):
+    labels = {600: 'around 10 minutes', 1800: 'around 30 minutes', 3600: 'around 1 hour', 7200: 'around 2 hours'}
+    if checkpoint in labels and abs(elapsed - checkpoint) <= 30:
+        return labels[checkpoint]
+    if elapsed <= 600:
+        return 'within 10 minutes'
+    if elapsed <= 1800:
+        return 'between 10 and 30 minutes'
+    if elapsed <= 3600:
+        return 'between 30 minutes and 1 hour'
+    if elapsed <= 7200:
+        return 'between 1 and 2 hours'
+    return 'after 2 hours'
+
+def next_checkpoint_delay(states, now):
+    delays = []
+    for account_states in states.values():
+        for item in account_states.values():
+            index = item.get('checkpoint_index', 0)
+            if item.get('status') not in ('inbox', 'missing') or item.get('monitoring_complete') or index >= len(CHECKPOINTS) or not item.get('first_seen'):
+                continue
+            delays.append(CHECKPOINTS[index] - (now - item['first_seen']).total_seconds())
+    return max(5, min(delays)) if delays else None
+
 # ---------- Session state defaults ----------
 if "creds_df" not in st.session_state:
     st.session_state.creds_df = pd.DataFrame([{"Email": "", "Password": ""}])
@@ -640,7 +664,7 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
             st.error(error)
 
     if fetch_type in ('incremental', 'last_n', 'date_range', 'all'):
-        st.session_state.manual_check_pending = True
+        st.session_state.schedule_refresh_pending = True
     if fetch_type in ('incremental', 'last_n', 'date_range', 'all'):
         st.session_state.last_fetch_seconds = time.monotonic() - fetch_started
     return any_run
@@ -752,14 +776,12 @@ def check_spam_moves(email_addr, password, df, previous, cursor, connection=None
                 continue
             item = state['message']
             first_seen = state.get('first_seen', now)
-            last_seen = state.get('last_seen', first_seen)
             elapsed = max(0, int((now - first_seen).total_seconds()))
-            events.append({'Detected (IST)': now.astimezone(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p'),
-                           'Last seen in Inbox (IST)': last_seen.astimezone(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p'),
-                           'Observed minutes to detection': round(elapsed / 60, 1),
+            period = detection_period(elapsed, state.get('scheduled_checkpoint'))
+            events.append({'Detected': period,
                            'Account': email_addr, 'Domain': item['Domain'], 'IP': item.get('IP', '-'),
                            'Subject': item['Subject'], 'Blast/Sub ID': item['Blast/Sub ID'], 'Gmail ID': gmail_id})
-            updated[gmail_id] = {**state, 'status': 'spam', 'observed_minutes': round(elapsed / 60, 1)}
+            updated[gmail_id] = {**state, 'status': 'spam', 'detection_period': period}
         return updated, events, {'validity': validity, 'last_uid': max([next_uid - 1 if cursor is None else last_uid] + [int(uid) for uid in uids])}
     finally:
         if connection is None:
@@ -807,7 +829,8 @@ def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new
                 continue
             index = state.get('checkpoint_index', 0)
             if index < len(CHECKPOINTS) and (force_check or age >= CHECKPOINTS[index]):
-                due[gmail_id] = state
+                scheduled = max((point for point in CHECKPOINTS[index:] if point <= age), default=None) if not force_check else None
+                due[gmail_id] = {**state, 'scheduled_checkpoint': scheduled}
         events = []
         if due:
             tracked = merged[merged['Gmail ID'].astype(str).isin(due)]
@@ -838,7 +861,7 @@ with col_f1:
         st.session_state.manual_check_pending = True
 
 with col_monitor:
-    monitor_minutes = st.number_input('Monitoring (minutes)', min_value=1, value=5, step=1, key='monitor_minutes')
+    st.markdown('**Monitoring**')
     monitor_enabled = st.checkbox('Monitor moves', value=False, key='monitor_enabled')
     progress_slot = st.empty()
 
@@ -874,7 +897,8 @@ with col_f4:
         st.session_state.last_new_counts = {}
         st.session_state.last_move_counts = {}
         st.session_state.monitor_full_accounts = set()
-        st.session_state.monitor_next = 0
+        st.session_state.monitor_next = None
+        st.session_state.schedule_refresh_pending = False
         st.session_state.pop('monitor_last', None)
         st.success("Cleared all fetched emails.")
         st.rerun()
@@ -894,18 +918,20 @@ if 'spam_cursors' not in st.session_state:
 if 'monitor_was_enabled' not in st.session_state:
     st.session_state.monitor_was_enabled = False
 if monitor_enabled and not st.session_state.monitor_was_enabled:
-    st.session_state.monitor_next = 0
-elif monitor_enabled and st.session_state.get('monitor_interval') != monitor_minutes:
-    st.session_state.monitor_next = time.monotonic() + monitor_minutes * 60
-st.session_state.monitor_interval = monitor_minutes
+    st.session_state.schedule_refresh_pending = True
 st.session_state.monitor_was_enabled = monitor_enabled
 active_accounts = frozenset(str(r.get('Email', '')).strip().lower() for _, r in st.session_state.creds_df.iterrows()
                             if str(r.get('Email', '')).strip() and str(r.get('Password', '')).strip())
 if active_accounts != st.session_state.get('monitor_known_accounts', frozenset()):
     st.session_state.monitor_known_accounts = active_accounts
     if active_accounts:
-        st.session_state.monitor_next = 0
-monitor_due = monitor_enabled and time.monotonic() >= st.session_state.get('monitor_next', 0)
+        st.session_state.schedule_refresh_pending = True
+if monitor_enabled and st.session_state.get('schedule_refresh_pending', False):
+    delay = next_checkpoint_delay(st.session_state.monitor_states, datetime.datetime.now(datetime.timezone.utc))
+    st.session_state.monitor_next = time.monotonic() + delay if delay is not None else None
+    st.session_state.schedule_refresh_pending = False
+deadline = st.session_state.get('monitor_next')
+monitor_due = monitor_enabled and deadline is not None and time.monotonic() >= deadline
 if monitor_enabled and (monitor_due or st.session_state.get('manual_check_pending', False)):
     check_started = time.monotonic()
     progress = progress_slot.progress(0, text='Monitoring accounts')
@@ -951,16 +977,10 @@ if monitor_enabled and (monitor_due or st.session_state.get('manual_check_pendin
     progress.empty()
     st.session_state.manual_check_pending = False
     st.session_state.last_move_check_seconds = time.monotonic() - check_started
-    next_delay = monitor_minutes * 60
-    now = datetime.datetime.now(datetime.timezone.utc)
-    for account_states in st.session_state.monitor_states.values():
-        for item in account_states.values():
-            index = item.get('checkpoint_index', 0)
-            if item.get('status') not in ('inbox', 'missing') or item.get('monitoring_complete') or index >= len(CHECKPOINTS) or not item.get('first_seen'):
-                continue
-            delay = CHECKPOINTS[index] - (now - item['first_seen']).total_seconds()
-            next_delay = min(next_delay, max(5, delay))
-    st.session_state.monitor_next = time.monotonic() + next_delay
+    next_delay = next_checkpoint_delay(st.session_state.monitor_states, datetime.datetime.now(datetime.timezone.utc))
+    if next_delay is not None and any(value is None for value in st.session_state.get('last_move_counts', {}).values()):
+        next_delay = max(30, next_delay)
+    st.session_state.monitor_next = time.monotonic() + next_delay if next_delay is not None else None
     st.session_state.monitor_last = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p')
 elif not monitor_enabled:
     st.session_state.manual_check_pending = False
@@ -989,15 +1009,17 @@ if 'last_fetch_seconds' in st.session_state:
 
 last_check = st.session_state.get('monitor_last', 'Not checked yet')
 col_monitor.caption(f'Last check: {last_check}' + (' IST' if last_check != 'Not checked yet' else ''))
-if monitor_enabled:
-    remaining = max(0, st.session_state.get('monitor_next', 0) - time.monotonic())
+if monitor_enabled and st.session_state.get('monitor_next') is not None:
+    remaining = max(0, st.session_state.monitor_next - time.monotonic())
     next_check = datetime.datetime.now(pytz.timezone('Asia/Kolkata')) + datetime.timedelta(seconds=remaining)
     col_monitor.caption(f"Next: approximately {next_check.strftime('%d-%b-%Y %I:%M:%S %p')} IST")
     @st.fragment(run_every=10)
     def monitor_timer():
-        if time.monotonic() >= st.session_state.get('monitor_next', 0):
+        if st.session_state.get('monitor_next') is not None and time.monotonic() >= st.session_state.monitor_next:
             st.rerun()
     monitor_timer()
+elif monitor_enabled:
+    col_monitor.caption('No scheduled checks. Fetch new messages to start monitoring.')
 else:
     st.write('Next automatic check: Off')
 
@@ -1062,7 +1084,7 @@ else:
 
 # ---------- TOP: Identifier table ----------
 st.subheader(f"🔎 Identifier Consensus (≥ {required_accounts_count} accounts)")
-st.caption("Counts use the last observed Inbox status; a message may move after monitoring ends. Move time runs from first Inbox observation to detection.")
+st.caption("Counts use the last observed Inbox status. Detection periods show when the app found a move; the exact move time is unknown.")
 
 identifier_rows = []
 for identifier, matching_rows in identifier_groups.items():
@@ -1099,7 +1121,7 @@ for identifier, matching_rows in identifier_groups.items():
             if ip and ip != '-':
                 inbox_ips.append(ip)
         elif status == 'spam':
-            row[em.split('@')[0]] = f"Moved to Spam / {ip_label} / observed {state.get('observed_minutes', '?')} min"
+            row[em.split('@')[0]] = f"Moved to Spam / {ip_label} / detected {state.get('detection_period', 'time unavailable')}"
         elif status in ('missing', 'other'):
             row[em.split('@')[0]] = '✕ (monitoring ended)' if state and state.get('monitoring_complete') else '✕'
         else:
