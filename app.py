@@ -593,13 +593,17 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
         email_addr, df_new, new_uid, err = future.result()
         if err:
             errors.append(f"{email_addr}: {err}")
+            st.session_state.setdefault('last_new_counts', {})[email_addr] = None
         else:
+            old_df = st.session_state.mailbox_data[email_addr]['df']
+            known = set(old_df['UID'].astype(str)) if 'UID' in old_df.columns else set()
+            st.session_state.setdefault('last_new_counts', {})[email_addr] = int((~df_new['UID'].astype(str).isin(known)).sum()) if not df_new.empty else 0
             if fetch_type == 'monitor_all':
                 st.session_state.monitor_full_accounts.add(email_addr)
         if not err and df_new is not None and not df_new.empty:
             any_run = True
-            df_new["is_new"] = True # Only this exact batch gets marked as new
             mailbox = st.session_state.mailbox_data[email_addr]
+            df_new["is_new"] = ~df_new['UID'].astype(str).isin(known)
             mailbox["df"] = pd.concat([mailbox["df"], df_new], ignore_index=True).drop_duplicates(subset=["UID"], keep='last')
             mailbox["last_uid"] = new_uid
             if 'monitor_states' not in st.session_state:
@@ -753,13 +757,16 @@ def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new
         imap.login(address, password)
         states = dict(previous)
         merged = df.copy()
+        new_count = None
         if fetch_new:
             new_df, last_uid = fetch_inbox_emails_single(address, password, last_uid=last_uid,
                                                           fetch_type='monitor_incremental', connection=imap)
+            if 'is_new' in merged.columns:
+                merged['is_new'] = False
+            known = set(merged['UID'].astype(str)) if 'UID' in merged.columns else set()
+            new_count = int((~new_df['UID'].astype(str).isin(known)).sum()) if not new_df.empty else 0
             if not new_df.empty:
-                if 'is_new' in merged.columns:
-                    merged['is_new'] = False
-                new_df['is_new'] = True
+                new_df['is_new'] = ~new_df['UID'].astype(str).isin(known)
                 merged = pd.concat([merged, new_df], ignore_index=True).drop_duplicates(subset=['UID'], keep='last')
                 seen_at = datetime.datetime.now(datetime.timezone.utc)
                 for _, item in new_df.iterrows():
@@ -770,7 +777,7 @@ def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new
                         states[gmail_id] = {'status': 'inbox', 'message': item.to_dict(), 'first_seen': first_seen,
                                             'last_seen': seen_at, 'spam_seen': old.get('spam_seen', False)}
         states, events, cursor = check_spam_moves(address, password, merged, states, cursor, connection=imap)
-        return merged, last_uid, states, events, cursor
+        return merged, last_uid, states, events, cursor, new_count
     finally:
         try:
             imap.logout()
@@ -819,6 +826,8 @@ with col_f4:
         st.session_state.monitor_states = {}
         st.session_state.spam_events = []
         st.session_state.spam_cursors = {}
+        st.session_state.last_new_counts = {}
+        st.session_state.last_move_counts = {}
         st.session_state.monitor_full_accounts = set()
         st.session_state.monitor_next = 0
         st.session_state.pop('monitor_last', None)
@@ -827,22 +836,7 @@ with col_f4:
 
 st.markdown("---")
 
-# ---------- Counts ----------
-st.markdown("### 📊 Email Counts per Account")
-if not st.session_state.mailbox_data:
-    st.write("No data fetched yet.")
-else:
-    active_emails = list(st.session_state.mailbox_data.keys())
-    if active_emails:
-        cols = st.columns(len(active_emails))
-        for i, em in enumerate(active_emails):
-            mailbox = st.session_state.mailbox_data[em]
-            total = len(mailbox["df"])
-            newc = int(mailbox["df"]["is_new"].sum()) if "is_new" in mailbox["df"].columns else 0
-            with cols[i]:
-                st.metric(label=em.split('@')[0], value=total, delta=f"{newc} New" if newc>0 else None)
-
-st.markdown("---")
+counts_slot = st.container()
 
 col_monitor.caption('Checks Inbox and moves while the session is open.')
 monitor_enabled = True
@@ -899,13 +893,19 @@ if monitor_due or st.session_state.get('manual_check_pending', False):
         for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
             address = futures[future]
             try:
-                merged, last_uid, states, events, cursor = future.result()
+                merged, last_uid, states, events, cursor, new_count = future.result()
                 st.session_state.mailbox_data[address]['df'] = merged
                 st.session_state.mailbox_data[address]['last_uid'] = last_uid
                 st.session_state.spam_cursors[address] = cursor
                 st.session_state.monitor_states[address] = states
                 st.session_state.spam_events.extend(events)
+                if new_count is not None:
+                    st.session_state.setdefault('last_new_counts', {})[address] = new_count
+                st.session_state.setdefault('last_move_counts', {})[address] = len(events)
             except Exception as exc:
+                if monitor_due:
+                    st.session_state.setdefault('last_new_counts', {})[address] = None
+                st.session_state.setdefault('last_move_counts', {})[address] = None
                 st.error(f'{address}: Monitoring failed: {exc}')
             progress.progress(completed / len(futures), text=f'Monitored {completed}/{len(futures)} accounts')
     progress.empty()
@@ -914,8 +914,27 @@ if monitor_due or st.session_state.get('manual_check_pending', False):
     st.session_state.monitor_next = time.monotonic() + monitor_minutes * 60
     st.session_state.monitor_last = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p')
 
+with counts_slot:
+    st.markdown("### 📊 Email Counts per Account")
+    if not st.session_state.mailbox_data:
+        st.write("No data fetched yet.")
+    else:
+        totals = Counter(event['Account'] for event in st.session_state.get('spam_events', []))
+        active_emails = list(st.session_state.mailbox_data)
+        cols = st.columns(len(active_emails))
+        for col, em in zip(cols, active_emails):
+            with col:
+                st.metric(label=em.split('@')[0], value=len(st.session_state.mailbox_data[em]['df']))
+                new_count = st.session_state.get('last_new_counts', {}).get(em)
+                moves = st.session_state.get('last_move_counts', {}).get(em)
+                new_text = str(new_count) if new_count is not None else '—'
+                move_text = str(moves) if moves is not None else '—'
+                st.caption(f"Last: {new_text} new → {move_text} moved · {totals[em]} total moved")
+        st.caption("New means first fetched in this session; the first fetch can include existing mail. — means not checked or failed.")
+    st.markdown('---')
+
 if 'last_fetch_seconds' in st.session_state:
-    st.caption(f"Last inbox fetch: {st.session_state.last_fetch_seconds:.1f}s; last movement check: {st.session_state.get('last_move_check_seconds', 0):.1f}s.")
+    col_f1.caption(f"Fetch: {st.session_state.last_fetch_seconds:.1f}s · Check: {st.session_state.get('last_move_check_seconds', 0):.1f}s")
 
 last_check = st.session_state.get('monitor_last', 'Not checked yet')
 col_monitor.caption(f'Last check: {last_check}' + (' IST' if last_check != 'Not checked yet' else ''))
@@ -941,7 +960,7 @@ if st.session_state.spam_events:
     st.subheader('Detected inbox-to-spam moves')
     st.dataframe(events_df.iloc[::-1], hide_index=True, use_container_width=True)
 else:
-    st.info('No inbox-to-spam moves detected yet.')
+    col_f1.caption('No moves detected yet.')
 
 st.markdown('---')
 
