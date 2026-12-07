@@ -771,6 +771,7 @@ with col_f4:
         st.session_state.spam_cursors = {}
         st.session_state.monitor_full_accounts = set()
         st.session_state.monitor_next = 0
+        st.session_state.pop('monitor_last', None)
         st.success("Cleared all fetched emails.")
         st.rerun()
 
@@ -796,6 +797,7 @@ st.markdown("---")
 st.markdown('### Inbox-to-Spam monitoring')
 monitor_minutes = st.number_input('Check interval (minutes)', min_value=1, value=5, step=1)
 monitor_enabled = st.checkbox('Automatically monitor inbox-to-spam moves', key='monitor_enabled')
+st.caption('Turn this on to check automatically at the interval above while this app session is open. A manual fetch or “Check for moves now” also runs a check.')
 if 'monitor_states' not in st.session_state:
     st.session_state.monitor_states = {}
 if 'spam_events' not in st.session_state:
@@ -854,23 +856,29 @@ if monitor_due or st.session_state.get('manual_check_pending', False):
 if 'last_fetch_seconds' in st.session_state:
     st.caption(f"Last inbox fetch: {st.session_state.last_fetch_seconds:.1f}s; last movement check: {st.session_state.get('last_move_check_seconds', 0):.1f}s.")
 
+last_check = st.session_state.get('monitor_last', 'Not checked yet')
+st.write(f'Last movement check attempted: {last_check}' + (' IST' if last_check != 'Not checked yet' else ''))
 if monitor_enabled:
-    @st.fragment(run_every=monitor_minutes * 60)
+    remaining = max(0, st.session_state.get('monitor_next', 0) - time.monotonic())
+    next_check = datetime.datetime.now(pytz.timezone('Asia/Kolkata')) + datetime.timedelta(seconds=remaining)
+    st.write(f"Next automatic check: approximately {next_check.strftime('%d-%b-%Y %I:%M:%S %p')} IST (every {monitor_minutes} min).")
+    @st.fragment(run_every=10)
     def monitor_timer():
         if time.monotonic() >= st.session_state.get('monitor_next', 0):
             st.rerun()
     monitor_timer()
-    st.caption(f"Last check: {st.session_state.get('monitor_last', '-')} IST. Monitors fetched messages and new inbox arrivals while this session is open.")
+else:
+    st.write('Next automatic check: Off')
 
 if st.session_state.spam_events:
     events_df = pd.DataFrame(st.session_state.spam_events)
-    st.subheader('Detected inbox-to-spam moves')
-    st.dataframe(events_df.iloc[::-1], hide_index=True, use_container_width=True)
     cols = st.columns(2)
     for col, field in zip(cols, ['Account', 'IP']):
         with col:
             st.write(f'Moves by {field}')
             st.dataframe(events_df.groupby(field, dropna=False).size().reset_index(name='Moves'), hide_index=True, use_container_width=True)
+    st.subheader('Detected inbox-to-spam moves')
+    st.dataframe(events_df.iloc[::-1], hide_index=True, use_container_width=True)
 else:
     st.info('No inbox-to-spam moves detected yet.')
 
