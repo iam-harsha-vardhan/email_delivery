@@ -8,6 +8,10 @@ import datetime
 import re
 import ipaddress
 import time
+import hmac
+import csv
+import io
+import hashlib
 from collections import Counter, deque
 import pandas as pd
 import pytz
@@ -18,6 +22,53 @@ from typing import List
 # ---------- Basic page ----------
 st.set_page_config(page_title="Dynamic Multi-Account Inbox Comparator", layout="wide")
 st.title("📧 Dynamic Multi-Account Inbox Comparator")
+
+try:
+    config = st.secrets['app']
+    master_password = config['master_password']
+    accounts_tsv = config['accounts_tsv']
+    if not isinstance(master_password, str) or not master_password.strip() or not isinstance(accounts_tsv, str):
+        raise ValueError('Missing configuration')
+except Exception:
+    st.error('Configure app.master_password and app.accounts_tsv in Streamlit Secrets.')
+    st.stop()
+
+if not st.session_state.get('unlocked', False):
+    with st.form('unlock'):
+        entered = st.text_input('Master password', type='password')
+        unlock = st.form_submit_button('Unlock')
+    if unlock:
+        if hmac.compare_digest(entered.encode('utf-8'), master_password.encode('utf-8')):
+            st.session_state.unlocked = True
+            st.rerun()
+        else:
+            st.error('Incorrect master password.')
+    st.stop()
+
+def parse_accounts_tsv(text):
+    accounts = []
+    seen = set()
+    for line_number, row in enumerate(csv.reader(io.StringIO(text), delimiter='\t'), 1):
+        if not row or all(not value.strip() for value in row):
+            continue
+        if line_number == 1 and len(row) == 2 and row[0].strip().lower() in ('email', 'gmail', 'email address') and row[1].strip().lower() in ('password', 'app password'):
+            continue
+        if len(row) != 2:
+            raise ValueError(f'Row {line_number}: expected two columns (email and app password).')
+        address, password = row[0].strip(), row[1].replace(' ', '').strip()
+        if '@' not in address or not password:
+            raise ValueError(f'Row {line_number}: email and app password are required.')
+        if address.lower() in seen:
+            raise ValueError(f'Row {line_number}: duplicate email address.')
+        seen.add(address.lower())
+        accounts.append({'Email': address, 'Password': password})
+    return pd.DataFrame(accounts, columns=['Email', 'Password'])
+
+try:
+    all_accounts = parse_accounts_tsv(accounts_tsv)
+except (ValueError, csv.Error) as exc:
+    st.error(f'Check the accounts in Streamlit Secrets: {exc}')
+    st.stop()
 
 # ---------- Configurable defaults (no UI knobs shown) ----------
 UID_SCAN_LIMIT = 2000  # how many recent UIDs to scan when using time windows
@@ -49,8 +100,6 @@ def next_checkpoint_delay(states, now):
     return max(5, min(delays)) if delays else None
 
 # ---------- Session state defaults ----------
-if "creds_df" not in st.session_state:
-    st.session_state.creds_df = pd.DataFrame([{"Email": "", "Password": ""}])
 if "mailbox_data" not in st.session_state:
     st.session_state.mailbox_data = {}  # {email: {"last_uid":..., "df": DataFrame, "uid_date_cache": {uid: datetime}}}
 
@@ -557,31 +606,24 @@ def highlight_presence_row(row):
     return highlight_new_rows(row)
 
 # ---------- UI: accounts ----------
-page = st.sidebar.radio('Page', ['Dashboard', 'Account settings'])
-if page == 'Account settings':
-    st.subheader('Account settings')
-    st.caption('Accounts and app passwords are kept only in this session and disappear when it ends.')
-    accounts = [str(value).strip() for value in st.session_state.creds_df['Email'] if str(value).strip()]
-    st.write('Session accounts:', ', '.join(accounts) if accounts else 'None')
-    with st.form('account_settings', clear_on_submit=True):
-        address = st.text_input('Gmail address').strip()
-        app_password = st.text_input('Gmail app password', type='password').strip()
-        save_account = st.form_submit_button('Add account')
-    if save_account:
-        if not address or not app_password or '@' not in address:
-            st.error('Enter a Gmail address and app password.')
-        else:
-            credentials = st.session_state.creds_df
-            credentials = credentials[credentials['Email'].astype(str).str.strip().str.lower() != address.lower()]
-            st.session_state.creds_df = pd.concat([credentials, pd.DataFrame([{'Email': address, 'Password': app_password}])], ignore_index=True)
-            st.success('Account added for this session.')
-            st.rerun()
-    if accounts:
-        remove_address = st.selectbox('Account to remove', accounts)
-        if st.button('Remove account'):
-            st.session_state.creds_df = st.session_state.creds_df[st.session_state.creds_df['Email'] != remove_address].reset_index(drop=True)
-            st.rerun()
-    st.stop()
+if st.sidebar.button('Lock app'):
+    st.session_state.clear()
+    st.rerun()
+st.markdown('### Select accounts')
+if all_accounts.empty:
+    st.info('Add your accounts in Streamlit Secrets, then reload the app.')
+selected_addresses = []
+if not all_accounts.empty:
+    account_columns = st.columns(min(3, len(all_accounts)))
+    for index, account in all_accounts.iterrows():
+        address = account['Email']
+        key = 'account_' + hashlib.sha256(address.lower().encode('utf-8')).hexdigest()
+        with account_columns[index % len(account_columns)]:
+            if st.checkbox(address, value=False, key=key):
+                selected_addresses.append(address)
+st.session_state.selected_creds_df = all_accounts[all_accounts['Email'].isin(selected_addresses)].copy()
+if all_accounts is not None and not all_accounts.empty and not selected_addresses:
+    st.info('Select at least one account to fetch or monitor.')
 
 # ---------- Thread-Safe Fetch Worker ----------
 def fetch_worker(email_addr, pwd, last_uid, fetch_type, fetch_n, fetch_unit):
@@ -599,10 +641,13 @@ def fetch_worker(email_addr, pwd, last_uid, fetch_type, fetch_n, fetch_unit):
 def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
     fetch_started = time.monotonic()
     any_run = False
+    if st.session_state.selected_creds_df.empty:
+        st.warning('Select at least one account first.')
+        return False
     
     # 1. Strip 'is_new' status globally before kicking off fresh fetch
     for email_addr, mailbox in st.session_state.mailbox_data.items():
-        if "is_new" in mailbox["df"].columns:
+        if email_addr in set(st.session_state.selected_creds_df['Email']) and "is_new" in mailbox["df"].columns:
             mailbox["df"]["is_new"] = False
 
     futures = []
@@ -611,7 +656,7 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
     # 2. Spawn concurrent fetch threads
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
         seen_accounts = set()
-        for i, r in st.session_state.creds_df.iterrows():
+        for i, r in st.session_state.selected_creds_df.iterrows():
             email_addr = r.get("Email","").strip()
             pwd = r.get("Password","").strip()
             if not email_addr or not pwd:
@@ -883,9 +928,11 @@ with col_f2:
             st.success("Fetched emails." if ok else "No emails found.")
 
 with col_f3:
-    non_empty = [r for _, r in st.session_state.creds_df.iterrows() if r.get("Email","").strip()]
+    non_empty = [r for _, r in st.session_state.selected_creds_df.iterrows() if r.get("Email","").strip()]
     avail = max(1, len(non_empty))
     default_n = 4 if avail >=4 else avail
+    if st.session_state.get('req_n', default_n) > avail:
+        st.session_state.req_n = avail
     required_accounts_count = st.number_input("Require Sub-ID presence in at least N accounts", min_value=1, max_value=avail, value=default_n, step=1, key="req_n")
 
 with col_f4:
@@ -920,14 +967,14 @@ if 'monitor_was_enabled' not in st.session_state:
 if monitor_enabled and not st.session_state.monitor_was_enabled:
     st.session_state.schedule_refresh_pending = True
 st.session_state.monitor_was_enabled = monitor_enabled
-active_accounts = frozenset(str(r.get('Email', '')).strip().lower() for _, r in st.session_state.creds_df.iterrows()
+active_accounts = frozenset(str(r.get('Email', '')).strip().lower() for _, r in st.session_state.selected_creds_df.iterrows()
                             if str(r.get('Email', '')).strip() and str(r.get('Password', '')).strip())
 if active_accounts != st.session_state.get('monitor_known_accounts', frozenset()):
     st.session_state.monitor_known_accounts = active_accounts
     if active_accounts:
         st.session_state.schedule_refresh_pending = True
 if monitor_enabled and st.session_state.get('schedule_refresh_pending', False):
-    delay = next_checkpoint_delay(st.session_state.monitor_states, datetime.datetime.now(datetime.timezone.utc))
+    delay = next_checkpoint_delay({em: st.session_state.monitor_states.get(em, {}) for em in selected_addresses}, datetime.datetime.now(datetime.timezone.utc))
     st.session_state.monitor_next = time.monotonic() + delay if delay is not None else None
     st.session_state.schedule_refresh_pending = False
 deadline = st.session_state.get('monitor_next')
@@ -938,7 +985,7 @@ if monitor_enabled and (monitor_due or st.session_state.get('manual_check_pendin
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
         futures = {}
         seen_accounts = set()
-        for _, account in st.session_state.creds_df.iterrows():
+        for _, account in st.session_state.selected_creds_df.iterrows():
             address = account.get('Email', '').strip()
             password = account.get('Password', '').strip()
             if not address or not password or address.lower() in seen_accounts:
@@ -977,8 +1024,8 @@ if monitor_enabled and (monitor_due or st.session_state.get('manual_check_pendin
     progress.empty()
     st.session_state.manual_check_pending = False
     st.session_state.last_move_check_seconds = time.monotonic() - check_started
-    next_delay = next_checkpoint_delay(st.session_state.monitor_states, datetime.datetime.now(datetime.timezone.utc))
-    if next_delay is not None and any(value is None for value in st.session_state.get('last_move_counts', {}).values()):
+    next_delay = next_checkpoint_delay({em: st.session_state.monitor_states.get(em, {}) for em in selected_addresses}, datetime.datetime.now(datetime.timezone.utc))
+    if next_delay is not None and any(st.session_state.get('last_move_counts', {}).get(em) is None for em in selected_addresses):
         next_delay = max(30, next_delay)
     st.session_state.monitor_next = time.monotonic() + next_delay if next_delay is not None else None
     st.session_state.monitor_last = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p')
@@ -989,9 +1036,11 @@ with counts_slot:
     st.markdown("### 📊 Email Counts per Account")
     if not st.session_state.mailbox_data:
         st.write("No data fetched yet.")
+    elif not any(em in st.session_state.mailbox_data for em in selected_addresses):
+        st.write("No data fetched for the selected accounts.")
     else:
         totals = Counter(event['Account'] for event in st.session_state.get('spam_events', []))
-        active_emails = list(st.session_state.mailbox_data)
+        active_emails = [em for em in selected_addresses if em in st.session_state.mailbox_data]
         cols = st.columns(len(active_emails))
         for col, em in zip(cols, active_emails):
             with col:
@@ -1023,8 +1072,9 @@ elif monitor_enabled:
 else:
     st.write('Next automatic check: Off')
 
-if st.session_state.spam_events:
-    events_df = pd.DataFrame(st.session_state.spam_events)
+selected_events = [event for event in st.session_state.spam_events if event['Account'] in selected_addresses]
+if selected_events:
+    events_df = pd.DataFrame(selected_events)
     cols = st.columns(2)
     for col, field in zip(cols, ['Account', 'IP']):
         with col:
@@ -1038,7 +1088,7 @@ else:
 st.markdown('---')
 
 # ---------- Build presence & asset maps ----------
-valid_emails = list(dict.fromkeys(r["Email"] for _, r in st.session_state.creds_df.iterrows() if r["Email"] in st.session_state.mailbox_data))
+valid_emails = list(dict.fromkeys(r["Email"] for _, r in st.session_state.selected_creds_df.iterrows() if r["Email"] in st.session_state.mailbox_data))
 
 identifier_groups = {}
 for email_addr in valid_emails:
