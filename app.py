@@ -22,6 +22,7 @@ st.title("📧 Dynamic Multi-Account Inbox Comparator")
 # ---------- Configurable defaults (no UI knobs shown) ----------
 UID_SCAN_LIMIT = 2000  # how many recent UIDs to scan when using time windows
 CHUNK_SIZE = 200       # how many UIDs to fetch per IMAP UID FETCH call
+CHECKPOINTS = (600, 1800, 3600, 7200)
 
 # ---------- Session state defaults ----------
 if "creds_df" not in st.session_state:
@@ -532,15 +533,31 @@ def highlight_presence_row(row):
     return highlight_new_rows(row)
 
 # ---------- UI: accounts ----------
-st.markdown("### 📋 Account Credentials")
-st.info("Add accounts (App Password recommended for Gmail).")
-
-column_config = {
-    "Email": st.column_config.TextColumn("Email", width="medium", required=True),
-    "Password": st.column_config.TextColumn("App Password", width="medium", required=True),
-}
-edited_df = st.data_editor(st.session_state.creds_df, num_rows="dynamic", column_config=column_config, key="editor", use_container_width=True, hide_index=False)
-st.session_state.creds_df = edited_df
+page = st.sidebar.radio('Page', ['Dashboard', 'Account settings'])
+if page == 'Account settings':
+    st.subheader('Account settings')
+    st.caption('Accounts and app passwords are kept only in this session and disappear when it ends.')
+    accounts = [str(value).strip() for value in st.session_state.creds_df['Email'] if str(value).strip()]
+    st.write('Session accounts:', ', '.join(accounts) if accounts else 'None')
+    with st.form('account_settings', clear_on_submit=True):
+        address = st.text_input('Gmail address').strip()
+        app_password = st.text_input('Gmail app password', type='password').strip()
+        save_account = st.form_submit_button('Add account')
+    if save_account:
+        if not address or not app_password or '@' not in address:
+            st.error('Enter a Gmail address and app password.')
+        else:
+            credentials = st.session_state.creds_df
+            credentials = credentials[credentials['Email'].astype(str).str.strip().str.lower() != address.lower()]
+            st.session_state.creds_df = pd.concat([credentials, pd.DataFrame([{'Email': address, 'Password': app_password}])], ignore_index=True)
+            st.success('Account added for this session.')
+            st.rerun()
+    if accounts:
+        remove_address = st.selectbox('Account to remove', accounts)
+        if st.button('Remove account'):
+            st.session_state.creds_df = st.session_state.creds_df[st.session_state.creds_df['Email'] != remove_address].reset_index(drop=True)
+            st.rerun()
+    st.stop()
 
 # ---------- Thread-Safe Fetch Worker ----------
 def fetch_worker(email_addr, pwd, last_uid, fetch_type, fetch_n, fetch_unit):
@@ -616,7 +633,7 @@ def process_fetch(fetch_type, fetch_n=None, fetch_unit='emails'):
                     continue
                 old = account_states.get(gmail_id, {})
                 first_seen = old.get('first_seen', seen_at) if old.get('status') == 'inbox' else seen_at
-                account_states[gmail_id] = {'status': 'inbox', 'message': item.to_dict(), 'first_seen': first_seen, 'last_seen': seen_at, 'spam_seen': old.get('spam_seen', False)}
+                account_states[gmail_id] = {**(old if old.get('status') == 'inbox' else {}), 'status': 'inbox', 'message': item.to_dict(), 'first_seen': first_seen, 'last_seen': seen_at, 'spam_seen': old.get('spam_seen', False)}
 
     if errors:
         for error in errors:
@@ -751,7 +768,7 @@ def check_spam_moves(email_addr, password, df, previous, cursor, connection=None
             except Exception:
                 pass
 
-def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new):
+def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new, force_check=False):
     imap = imaplib.IMAP4_SSL('imap.gmail.com')
     try:
         imap.login(address, password)
@@ -774,9 +791,34 @@ def monitor_account(address, password, df, last_uid, previous, cursor, fetch_new
                     if gmail_id.isdigit():
                         old = states.get(gmail_id, {})
                         first_seen = old.get('first_seen', seen_at) if old.get('status') == 'inbox' else seen_at
-                        states[gmail_id] = {'status': 'inbox', 'message': item.to_dict(), 'first_seen': first_seen,
+                        states[gmail_id] = {**(old if old.get('status') == 'inbox' else {}), 'status': 'inbox', 'message': item.to_dict(), 'first_seen': first_seen,
                                             'last_seen': seen_at, 'spam_seen': old.get('spam_seen', False)}
-        states, events, cursor = check_spam_moves(address, password, merged, states, cursor, connection=imap)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        due = {}
+        for gmail_id, state in list(states.items()):
+            if state.get('status') not in ('inbox', 'missing') or state.get('monitoring_complete'):
+                continue
+            first_seen = state.get('first_seen')
+            if first_seen is None:
+                continue
+            age = (now - first_seen).total_seconds()
+            if age > CHECKPOINTS[-1] + 30:
+                states[gmail_id] = {**state, 'monitoring_complete': True}
+                continue
+            index = state.get('checkpoint_index', 0)
+            if index < len(CHECKPOINTS) and (force_check or age >= CHECKPOINTS[index]):
+                due[gmail_id] = state
+        events = []
+        if due:
+            tracked = merged[merged['Gmail ID'].astype(str).isin(due)]
+            checked, events, cursor = check_spam_moves(address, password, tracked, due, None, connection=imap)
+            for gmail_id, item in checked.items():
+                old = due[gmail_id]
+                age = (now - old['first_seen']).total_seconds()
+                index = old.get('checkpoint_index', 0)
+                while index < len(CHECKPOINTS) and age >= CHECKPOINTS[index]:
+                    index += 1
+                states[gmail_id] = {**item, 'checkpoint_index': index, 'monitoring_complete': index == len(CHECKPOINTS)}
         return merged, last_uid, states, events, cursor, new_count
     finally:
         try:
@@ -792,9 +834,12 @@ with col_f1:
     if st.button("🔄 Fetch New (incremental)"):
         ok = process_fetch('incremental')
         st.success("Fetched incremental emails." if ok else "No new emails found.")
+    if st.button('Check for moves now', disabled=not st.session_state.get('monitor_enabled', False), help='Enable Monitor moves to check for moves.'):
+        st.session_state.manual_check_pending = True
 
 with col_monitor:
     monitor_minutes = st.number_input('Monitoring (minutes)', min_value=1, value=5, step=1, key='monitor_minutes')
+    monitor_enabled = st.checkbox('Monitor moves', value=False, key='monitor_enabled')
     progress_slot = st.empty()
 
 with col_f2:
@@ -838,8 +883,8 @@ st.markdown("---")
 
 counts_slot = st.container()
 
-col_monitor.caption('Checks Inbox and moves while the session is open.')
-monitor_enabled = True
+col_monitor.caption('Checks new Inbox messages and moves while this session is open.')
+col_monitor.caption('Each message is checked about 10, 30, 60 and 120 minutes after it is first seen.')
 if 'monitor_states' not in st.session_state:
     st.session_state.monitor_states = {}
 if 'spam_events' not in st.session_state:
@@ -850,7 +895,6 @@ if 'monitor_was_enabled' not in st.session_state:
     st.session_state.monitor_was_enabled = False
 if monitor_enabled and not st.session_state.monitor_was_enabled:
     st.session_state.monitor_next = 0
-    st.session_state.monitor_full_accounts = set()
 elif monitor_enabled and st.session_state.get('monitor_interval') != monitor_minutes:
     st.session_state.monitor_next = time.monotonic() + monitor_minutes * 60
 st.session_state.monitor_interval = monitor_minutes
@@ -861,11 +905,8 @@ if active_accounts != st.session_state.get('monitor_known_accounts', frozenset()
     st.session_state.monitor_known_accounts = active_accounts
     if active_accounts:
         st.session_state.monitor_next = 0
-if st.button('Check for moves now'):
-    st.session_state.manual_check_pending = True
-
 monitor_due = monitor_enabled and time.monotonic() >= st.session_state.get('monitor_next', 0)
-if monitor_due or st.session_state.get('manual_check_pending', False):
+if monitor_enabled and (monitor_due or st.session_state.get('manual_check_pending', False)):
     check_started = time.monotonic()
     progress = progress_slot.progress(0, text='Monitoring accounts')
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
@@ -888,7 +929,8 @@ if monitor_due or st.session_state.get('manual_check_pending', False):
             mailbox = st.session_state.mailbox_data[address]
             future = executor.submit(monitor_account, address, password, mailbox_df, mailbox.get('last_uid'),
                                      st.session_state.monitor_states.get(address, {}),
-                                     st.session_state.spam_cursors.get(address), monitor_due)
+                                 st.session_state.spam_cursors.get(address), monitor_due,
+                                 st.session_state.get('manual_check_pending', False))
             futures[future] = address
         for completed, future in enumerate(concurrent.futures.as_completed(futures), 1):
             address = futures[future]
@@ -903,16 +945,25 @@ if monitor_due or st.session_state.get('manual_check_pending', False):
                     st.session_state.setdefault('last_new_counts', {})[address] = new_count
                 st.session_state.setdefault('last_move_counts', {})[address] = len(events)
             except Exception as exc:
-                if monitor_due:
-                    st.session_state.setdefault('last_new_counts', {})[address] = None
                 st.session_state.setdefault('last_move_counts', {})[address] = None
                 st.error(f'{address}: Monitoring failed: {exc}')
             progress.progress(completed / len(futures), text=f'Monitored {completed}/{len(futures)} accounts')
     progress.empty()
     st.session_state.manual_check_pending = False
     st.session_state.last_move_check_seconds = time.monotonic() - check_started
-    st.session_state.monitor_next = time.monotonic() + monitor_minutes * 60
+    next_delay = monitor_minutes * 60
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for account_states in st.session_state.monitor_states.values():
+        for item in account_states.values():
+            index = item.get('checkpoint_index', 0)
+            if item.get('status') not in ('inbox', 'missing') or item.get('monitoring_complete') or index >= len(CHECKPOINTS) or not item.get('first_seen'):
+                continue
+            delay = CHECKPOINTS[index] - (now - item['first_seen']).total_seconds()
+            next_delay = min(next_delay, max(5, delay))
+    st.session_state.monitor_next = time.monotonic() + next_delay
     st.session_state.monitor_last = datetime.datetime.now(pytz.timezone('Asia/Kolkata')).strftime('%d-%b-%Y %I:%M:%S %p')
+elif not monitor_enabled:
+    st.session_state.manual_check_pending = False
 
 with counts_slot:
     st.markdown("### 📊 Email Counts per Account")
@@ -1011,7 +1062,7 @@ else:
 
 # ---------- TOP: Identifier table ----------
 st.subheader(f"🔎 Identifier Consensus (≥ {required_accounts_count} accounts)")
-st.caption("Counts include Inbox at last fetch until monitoring checks the message. Move time runs from first observed Inbox check to detection.")
+st.caption("Counts use the last observed Inbox status; a message may move after monitoring ends. Move time runs from first Inbox observation to detection.")
 
 identifier_rows = []
 for identifier, matching_rows in identifier_groups.items():
@@ -1044,26 +1095,27 @@ for identifier, matching_rows in identifier_groups.items():
         ip = item.get("IP")
         ip_label = ip if ip and ip != '-' else 'No IP'
         if status == 'inbox':
-            row[em.split('@')[0]] = ip_label
+            row[em.split('@')[0]] = f"Last seen: {ip_label} (monitoring ended)" if state and state.get('monitoring_complete') else ip_label
             if ip and ip != '-':
                 inbox_ips.append(ip)
         elif status == 'spam':
             row[em.split('@')[0]] = f"Moved to Spam / {ip_label} / observed {state.get('observed_minutes', '?')} min"
         elif status in ('missing', 'other'):
-            row[em.split('@')[0]] = '✕'
+            row[em.split('@')[0]] = '✕ (monitoring ended)' if state and state.get('monitoring_complete') else '✕'
         else:
             row[em.split('@')[0]] = f"Inbox at fetch / {ip_label}"
             if ip and ip != '-':
                 inbox_ips.append(ip)
     ip_counts = Counter(inbox_ips)
-    row["Total - IP counts"] = " - ".join(map(str, [statuses["inbox"] + statuses["not checked"]] + [count for _, count in ip_counts.most_common()]))
+    ip_count_text = ', '.join(str(count) for _, count in ip_counts.most_common()) or '-'
+    row["Total (IP counts)"] = f"{statuses['inbox'] + statuses['not checked']} ({ip_count_text})"
     row["IP breakdown"] = ", ".join(f"{ip}: {count}" for ip, count in ip_counts.most_common()) or "-"
     identifier_rows.append((latest.get("Date_dt") if pd.notna(latest.get("Date_dt")) else None, row))
 
 identifier_rows_sorted = [r for _,r in sorted(identifier_rows, key=lambda x: (x[0] is not None, x[0] or datetime.datetime.min), reverse=True)]
 if identifier_rows_sorted:
     identifier_df = pd.DataFrame(identifier_rows_sorted)
-    display_cols = ["Domain","From","Subject",identifier_column_name,"Time (IST)","Total - IP counts", "IP breakdown"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
+    display_cols = ["Domain","From","Subject",identifier_column_name,"Total (IP counts)","Time (IST)", "IP breakdown"] + [e.split('@')[0] for e in valid_emails] + ["is_new"]
     identifier_df = identifier_df.rename(columns={"Identifier": identifier_column_name})
     identifier_df = apply_default_index(identifier_df.reindex(columns=display_cols, fill_value="-"))
     st.dataframe(identifier_df.style.apply(highlight_new_rows, axis=1), hide_index=False, column_config={"is_new": None}, use_container_width=True)
@@ -1076,9 +1128,9 @@ st.markdown("---")
 with st.expander("Show Individual Raw Messages"):
     for em in valid_emails:
         mailbox = st.session_state.mailbox_data[em]
-        st.markdown(f"**{em}** — Stored: {len(mailbox['df'])}")
-        if not mailbox["df"].empty:
-            df_to_show = mailbox["df"].copy()
+        df_to_show = mailbox['df'].copy()
+        st.markdown(f"**{em}** — Stored: {len(df_to_show)}")
+        if not df_to_show.empty:
             df_to_show['UID_int'] = pd.to_numeric(df_to_show['UID'], errors='coerce')
             sorted_show = df_to_show.sort_values(by=["is_new","Date_dt","UID_int"], ascending=[False,False,False])
             st.dataframe(apply_default_index(sorted_show.drop(columns=['UID_int'])), hide_index=False, use_container_width=True)
