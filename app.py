@@ -104,7 +104,8 @@ def movement_key(event):
     if domain and domain != '-' and subject and subject not in ('-', 'no subject'):
         # shortcut: identical subjects on one domain can merge different sends; use identifiers when available.
         return ('sender-subject', domain, sender, subject)
-    return ('delivery', value('Account').casefold(), value('Gmail ID'))
+    gmail_id = value('Gmail ID')
+    return ('delivery', value('Account').casefold(), gmail_id if gmail_id and gmail_id != '-' else value('UID'))
 
 def grouped_movements(events):
     groups = {}
@@ -154,6 +155,11 @@ def movement_statistics(observations, events):
                     'Moved %': f'{100 * moved_count / total:.1f}%'}
                    for domain, (moved_count, total) in sorted(domains.items())]
     return domain_rows, messages
+
+def account_movement_stats(address, observations, events):
+    observed = {movement_key({**item, 'Account': address}) for item in observations}
+    moved = {movement_key(item) for item in events if item.get('Account') == address}
+    return len(moved & observed), len(observed)
 
 # ---------- Session state defaults ----------
 if "mailbox_data" not in st.session_state:
@@ -1070,23 +1076,28 @@ elif not monitor_enabled:
 
 with counts_slot:
     st.markdown("### 📊 Email Counts per Account")
-    if not st.session_state.mailbox_data:
-        st.write("No data fetched yet.")
-    elif not any(em in st.session_state.mailbox_data for em in selected_addresses):
-        st.write("No data fetched for the selected accounts.")
+    if not selected_addresses:
+        st.write("Select accounts to see their statistics.")
     else:
-        totals = Counter(account for account, _ in {(event['Account'], movement_key(event)) for event in st.session_state.get('spam_events', [])})
-        active_emails = [em for em in selected_addresses if em in st.session_state.mailbox_data]
-        cols = st.columns(len(active_emails))
-        for col, em in zip(cols, active_emails):
+        cols = st.columns(max(1, len(selected_addresses)))
+        for col, em in zip(cols, selected_addresses):
             with col:
-                st.metric(label=em.split('@')[0], value=len(st.session_state.mailbox_data[em]['df']))
+                mailbox = st.session_state.mailbox_data.get(em)
+                if mailbox is None:
+                    st.metric(label=em.split('@')[0], value='—')
+                    st.caption('Not fetched yet')
+                    continue
+                df = mailbox['df']
+                st.metric(label=em.split('@')[0], value=len(df))
                 new_count = st.session_state.get('last_new_counts', {}).get(em)
                 moves = st.session_state.get('last_move_counts', {}).get(em)
                 new_text = str(new_count) if new_count is not None else '—'
                 move_text = str(moves) if moves is not None else '—'
-                st.caption(f"Last: {new_text} new → {move_text} moved · {totals[em]} total moved")
-        st.caption("New means first fetched in this session; the first fetch can include existing mail. — means not checked or failed.")
+                moved, observed = account_movement_stats(em, df.to_dict('records'), st.session_state.get('spam_events', []))
+                percentage = f'{100 * moved / observed:.1f}%' if observed else '—'
+                st.caption(f"Last: {new_text} new → {move_text} moved")
+                st.caption(f"Moved: {moved} / {observed} ({percentage})")
+        st.caption("Moved counts distinct messages ever detected in Spam for each account during this session. — means not checked or failed.")
     st.markdown('---')
 
 if 'last_fetch_seconds' in st.session_state:
@@ -1126,12 +1137,10 @@ if observations:
         st.dataframe(pd.DataFrame(domain_rows, columns=['Domain', 'Moved %']), hide_index=True, height=200, use_container_width=True)
         st.write('Moves by message')
         st.dataframe(pd.DataFrame(message_rows, columns=['Message', 'Moved %']), hide_index=True, height=200, use_container_width=True)
-        with st.expander('Moves by IP and account'):
-            for field in ['IP', 'Account']:
-                st.write(f'Moves by {field}')
-                counts = Counter(value for group in all_movement_groups.values() for value in group[field])
-                summary = pd.DataFrame(counts.most_common(), columns=[field, 'Unique mails moved'])
-                st.dataframe(summary, hide_index=True, use_container_width=True)
+        with st.expander('Moves by IP'):
+            counts = Counter(value for group in all_movement_groups.values() for value in group['IP'])
+            summary = pd.DataFrame(counts.most_common(), columns=['IP', 'Unique mails moved'])
+            st.dataframe(summary, hide_index=True, use_container_width=True)
     with main_col:
         st.subheader('Detected inbox-to-spam moves')
         st.caption('Matched by Blast/Sub ID only. Domain % is moved messages ÷ observed messages; message % is moved accounts ÷ observed accounts. Selected accounts and fetched mail in this session are included.')
