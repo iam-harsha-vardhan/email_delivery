@@ -121,6 +121,8 @@ def grouped_movements(events):
     return groups
 
 def movement_statistics(observations, events):
+    observations = [item for item in observations if movement_key(item)[0] == 'identifier']
+    events = [item for item in events if movement_key(item)[0] == 'identifier']
     observed = grouped_movements(observations)
     moved = grouped_movements(events)
     observed_domain_accounts = {}
@@ -1115,34 +1117,33 @@ for address in selected_addresses:
             item['Account'] = address
             observations.append(item)
 if observations:
-    movement_groups = grouped_movements(selected_events)
+    all_movement_groups = grouped_movements(selected_events)
+    movement_groups = {key: group for key, group in all_movement_groups.items() if key[0] == 'identifier'}
     domain_rows, message_rows = movement_statistics(observations, selected_events)
     main_col, summary_col = st.columns([4, 1])
     with summary_col:
         st.write('Moves by domain')
-        st.dataframe(pd.DataFrame(domain_rows, columns=['Domain', 'Moved / observed', 'Moved %']), hide_index=True, height=200, use_container_width=True)
+        st.dataframe(pd.DataFrame(domain_rows, columns=['Domain', 'Moved %']), hide_index=True, height=200, use_container_width=True)
         st.write('Moves by message')
-        st.dataframe(pd.DataFrame(message_rows, columns=['Message', 'Moved / delivered', 'Moved %']), hide_index=True, height=200, use_container_width=True)
+        st.dataframe(pd.DataFrame(message_rows, columns=['Message', 'Moved %']), hide_index=True, height=200, use_container_width=True)
         with st.expander('Moves by IP and account'):
             for field in ['IP', 'Account']:
                 st.write(f'Moves by {field}')
-                counts = Counter(value for group in movement_groups.values() for value in group[field])
+                counts = Counter(value for group in all_movement_groups.values() for value in group[field])
                 summary = pd.DataFrame(counts.most_common(), columns=[field, 'Unique mails moved'])
                 st.dataframe(summary, hide_index=True, use_container_width=True)
     with main_col:
         st.subheader('Detected inbox-to-spam moves')
-        st.caption('Domain %: distinct messages ever detected in Spam ÷ messages observed. Message %: accounts ever detected in Spam ÷ accounts where that message was observed. Only selected accounts and fetched mail in this session are included; sender and subject matching is approximate.')
-        match_labels = {'identifier': 'Blast/Sub ID', 'message-id': 'Message-ID', 'sender-subject': 'Sender + subject (approximate)', 'delivery': 'Individual delivery'}
+        st.caption('Matched by Blast/Sub ID only. Domain % is moved messages ÷ observed messages; message % is moved accounts ÷ observed accounts. Selected accounts and fetched mail in this session are included.')
         rows = [{'Domain': ', '.join(sorted(group['Domain'])) or '-',
                  'Subject': group['Subject'], 'Blast/Sub ID': group['Blast/Sub ID'],
                  'Moved accounts': len(group['Account']), 'Accounts': ', '.join(sorted(group['Account'])),
-                 'IPs': ', '.join(sorted(group['IP'])) or '-', 'Detected': ', '.join(sorted(group['Detected'])) or '-',
-                 'Matched by': match_labels[group['Match']]}
+                 'IPs': ', '.join(sorted(group['IP'])) or '-', 'Detected': ', '.join(sorted(group['Detected'])) or '-'}
                 for group in movement_groups.values()]
         if rows:
             st.dataframe(pd.DataFrame(rows[::-1]), hide_index=True, use_container_width=True)
         else:
-            st.info('No inbox-to-spam moves detected yet.')
+            st.info('No inbox-to-spam moves with a Blast/Sub ID detected yet.')
 else:
     col_f1.caption('No moves detected yet.')
 
