@@ -89,6 +89,70 @@ def detection_period(elapsed, checkpoint=None):
         return 'between 1 and 2 hours'
     return 'after 2 hours'
 
+def movement_key(event):
+    def value(field):
+        item = event.get(field)
+        return str(item).strip() if item is not None and not pd.isna(item) else ''
+    identifier = value('Blast/Sub ID')
+    if identifier and identifier != '-':
+        return ('identifier', identifier.casefold())
+    message_id = value('Message-ID').strip('<>')
+    if message_id and message_id != '-':
+        local, separator, domain = message_id.rpartition('@')
+        return ('message-id', local + separator + domain.lower() if separator else message_id)
+    domain, sender, subject = value('Domain').casefold(), value('From').casefold(), value('Subject').casefold()
+    if domain and domain != '-' and subject and subject not in ('-', 'no subject'):
+        # shortcut: identical subjects on one domain can merge different sends; use identifiers when available.
+        return ('sender-subject', domain, sender, subject)
+    return ('delivery', value('Account').casefold(), value('Gmail ID'))
+
+def grouped_movements(events):
+    groups = {}
+    for event in events:
+        key = movement_key(event)
+        group = groups.setdefault(key, {'Domain': set(), 'IP': set(), 'Account': set(),
+                                        'Subject': event.get('Subject', '-'),
+                                        'Blast/Sub ID': event.get('Blast/Sub ID', '-'),
+                                        'Detected': set(), 'Match': key[0]})
+        for field in ('Domain', 'IP', 'Account', 'Detected'):
+            item = event.get(field)
+            if item is not None and not pd.isna(item) and str(item).strip() and str(item).strip() != '-':
+                group[field].add(str(item).strip())
+    return groups
+
+def movement_statistics(observations, events):
+    observed = grouped_movements(observations)
+    moved = grouped_movements(events)
+    observed_domain_accounts = {}
+    moved_domain_accounts = {}
+    for records, target in ((observations, observed_domain_accounts), (events, moved_domain_accounts)):
+        for item in records:
+            domain, account = item.get('Domain'), item.get('Account')
+            if domain is None or account is None or pd.isna(domain) or pd.isna(account):
+                continue
+            domain, account = str(domain).strip(), str(account).strip()
+            if domain and domain != '-' and account:
+                target.setdefault((domain, movement_key(item)), set()).add(account)
+    domains = {}
+    messages = []
+    for key, group in sorted(observed.items(), key=lambda item: item[0] in moved, reverse=True):
+        moved_group = moved.get(key)
+        moved_accounts = group['Account'] & moved_group['Account'] if moved_group else set()
+        for domain in group['Domain']:
+            totals = domains.setdefault(domain, [0, 0])
+            totals[1] += 1
+            pair = (domain, key)
+            if observed_domain_accounts.get(pair, set()) & moved_domain_accounts.get(pair, set()):
+                totals[0] += 1
+        count = len(group['Account'])
+        label = group['Blast/Sub ID'] if key[0] == 'identifier' else (key[1] if key[0] == 'message-id' else group['Subject'])
+        messages.append({'Message': label, 'Moved / delivered': f'{len(moved_accounts)} / {count}',
+                         'Moved %': f'{100 * len(moved_accounts) / count:.1f}%' if count else '—'})
+    domain_rows = [{'Domain': domain, 'Moved / observed': f'{moved_count} / {total}',
+                    'Moved %': f'{100 * moved_count / total:.1f}%'}
+                   for domain, (moved_count, total) in sorted(domains.items())]
+    return domain_rows, messages
+
 # ---------- Session state defaults ----------
 if "mailbox_data" not in st.session_state:
     st.session_state.mailbox_data = {}  # {email: {"last_uid":..., "df": DataFrame, "uid_date_cache": {uid: datetime}}}
@@ -822,7 +886,8 @@ def check_spam_moves(email_addr, password, df, previous, cursor, connection=None
             period = detection_period(elapsed, state.get('scheduled_checkpoint'))
             events.append({'Detected': period,
                            'Account': email_addr, 'Domain': item['Domain'], 'IP': item.get('IP', '-'),
-                           'Subject': item['Subject'], 'Blast/Sub ID': item['Blast/Sub ID'], 'Gmail ID': gmail_id})
+                           'From': item.get('From', '-'), 'Subject': item['Subject'],
+                           'Blast/Sub ID': item['Blast/Sub ID'], 'Message-ID': item.get('Message-ID', ''), 'Gmail ID': gmail_id})
             updated[gmail_id] = {**state, 'status': 'spam', 'detection_period': period}
         return updated, events, {'validity': validity, 'last_uid': max([next_uid - 1 if cursor is None else last_uid] + [int(uid) for uid in uids])}
     finally:
@@ -984,7 +1049,7 @@ if inbox_due or st.session_state.get('manual_check_pending', False):
                 st.session_state.spam_events.extend(events)
                 if new_count is not None:
                     st.session_state.setdefault('last_new_counts', {})[address] = new_count
-                st.session_state.setdefault('last_move_counts', {})[address] = len(events)
+                st.session_state.setdefault('last_move_counts', {})[address] = len({movement_key(event) for event in events})
             except Exception as exc:
                 st.session_state.setdefault('last_move_counts', {})[address] = None
                 if inbox_due:
@@ -1008,7 +1073,7 @@ with counts_slot:
     elif not any(em in st.session_state.mailbox_data for em in selected_addresses):
         st.write("No data fetched for the selected accounts.")
     else:
-        totals = Counter(event['Account'] for event in st.session_state.get('spam_events', []))
+        totals = Counter(account for account, _ in {(event['Account'], movement_key(event)) for event in st.session_state.get('spam_events', [])})
         active_emails = [em for em in selected_addresses if em in st.session_state.mailbox_data]
         cols = st.columns(len(active_emails))
         for col, em in zip(cols, active_emails):
@@ -1042,15 +1107,42 @@ elif not monitor_enabled:
     st.write('Next automatic check: Off')
 
 selected_events = [event for event in st.session_state.spam_events if event['Account'] in selected_addresses]
-if selected_events:
-    events_df = pd.DataFrame(selected_events)
-    cols = st.columns(3)
-    for col, field in zip(cols, ['Domain', 'IP', 'Account']):
-        with col:
-            st.write(f'Moves by {field}')
-            st.dataframe(events_df.groupby(field, dropna=False).size().reset_index(name='Moves'), hide_index=True, use_container_width=True)
-    st.subheader('Detected inbox-to-spam moves')
-    st.dataframe(events_df.iloc[::-1], hide_index=True, use_container_width=True)
+observations = []
+for address in selected_addresses:
+    mailbox = st.session_state.mailbox_data.get(address)
+    if mailbox:
+        for item in mailbox['df'].to_dict('records'):
+            item['Account'] = address
+            observations.append(item)
+if observations:
+    movement_groups = grouped_movements(selected_events)
+    domain_rows, message_rows = movement_statistics(observations, selected_events)
+    main_col, summary_col = st.columns([4, 1])
+    with summary_col:
+        st.write('Moves by domain')
+        st.dataframe(pd.DataFrame(domain_rows, columns=['Domain', 'Moved / observed', 'Moved %']), hide_index=True, height=200, use_container_width=True)
+        st.write('Moves by message')
+        st.dataframe(pd.DataFrame(message_rows, columns=['Message', 'Moved / delivered', 'Moved %']), hide_index=True, height=200, use_container_width=True)
+        with st.expander('Moves by IP and account'):
+            for field in ['IP', 'Account']:
+                st.write(f'Moves by {field}')
+                counts = Counter(value for group in movement_groups.values() for value in group[field])
+                summary = pd.DataFrame(counts.most_common(), columns=[field, 'Unique mails moved'])
+                st.dataframe(summary, hide_index=True, use_container_width=True)
+    with main_col:
+        st.subheader('Detected inbox-to-spam moves')
+        st.caption('Domain %: distinct messages ever detected in Spam ÷ messages observed. Message %: accounts ever detected in Spam ÷ accounts where that message was observed. Only selected accounts and fetched mail in this session are included; sender and subject matching is approximate.')
+        match_labels = {'identifier': 'Blast/Sub ID', 'message-id': 'Message-ID', 'sender-subject': 'Sender + subject (approximate)', 'delivery': 'Individual delivery'}
+        rows = [{'Domain': ', '.join(sorted(group['Domain'])) or '-',
+                 'Subject': group['Subject'], 'Blast/Sub ID': group['Blast/Sub ID'],
+                 'Moved accounts': len(group['Account']), 'Accounts': ', '.join(sorted(group['Account'])),
+                 'IPs': ', '.join(sorted(group['IP'])) or '-', 'Detected': ', '.join(sorted(group['Detected'])) or '-',
+                 'Matched by': match_labels[group['Match']]}
+                for group in movement_groups.values()]
+        if rows:
+            st.dataframe(pd.DataFrame(rows[::-1]), hide_index=True, use_container_width=True)
+        else:
+            st.info('No inbox-to-spam moves detected yet.')
 else:
     col_f1.caption('No moves detected yet.')
 
