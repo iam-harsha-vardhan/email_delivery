@@ -121,45 +121,50 @@ def grouped_movements(events):
                 group[field].add(str(item).strip())
     return groups
 
-def movement_statistics(observations, events):
-    observations = [item for item in observations if movement_key(item)[0] == 'identifier']
-    events = [item for item in events if movement_key(item)[0] == 'identifier']
-    observed = grouped_movements(observations)
-    moved = grouped_movements(events)
-    observed_domain_accounts = {}
-    moved_domain_accounts = {}
-    for records, target in ((observations, observed_domain_accounts), (events, moved_domain_accounts)):
+def inbox_moved_counts(observations, monitor_states):
+    latest = {}
+    for item in observations:
+        key = movement_key(item)
+        if key[0] != 'identifier':
+            continue
+        account = item.get('Account', '')
+        uid = str(item.get('UID', ''))
+        if not account or not uid.isdigit():
+            continue
+        slot = (key, account)
+        if slot not in latest or int(uid) > int(latest[slot]['UID']):
+            latest[slot] = item
+    totals = {}
+    for (key, account), item in latest.items():
+        state = monitor_states.get(account, {}).get(str(item.get('Gmail ID', '')))
+        status = state.get('status') if state else 'inbox'
+        counts = totals.setdefault(key, [0, 0])
+        if status == 'inbox':
+            counts[0] += 1
+        elif status == 'spam':
+            counts[1] += 1
+    return {key: f'{inbox} / {moved}' for key, (inbox, moved) in totals.items()}
+
+def overall_movement_stats(observations, events):
+    observed = [item for item in observations if movement_key(item)[0] == 'identifier']
+    moved = [item for item in events if movement_key(item)[0] == 'identifier']
+    observed_groups = grouped_movements(observed)
+    moved_groups = grouped_movements(moved)
+    matched_messages = {key for key, group in observed_groups.items()
+                        if key in moved_groups and group['Account'] & moved_groups[key]['Account']}
+    observed_pairs = set()
+    moved_pairs = set()
+    for records, pairs in ((observed, observed_pairs), (moved, moved_pairs)):
         for item in records:
             domain, account = item.get('Domain'), item.get('Account')
             if domain is None or account is None or pd.isna(domain) or pd.isna(account):
                 continue
-            domain, account = str(domain).strip(), str(account).strip()
+            domain, account = str(domain).strip().lower(), str(account).strip().lower()
             if domain and domain != '-' and account:
-                target.setdefault((domain, movement_key(item)), set()).add(account)
-    domains = {}
-    messages = []
-    for key, group in sorted(observed.items(), key=lambda item: item[0] in moved, reverse=True):
-        moved_group = moved.get(key)
-        moved_accounts = group['Account'] & moved_group['Account'] if moved_group else set()
-        for domain in group['Domain']:
-            totals = domains.setdefault(domain, [0, 0])
-            totals[1] += 1
-            pair = (domain, key)
-            if observed_domain_accounts.get(pair, set()) & moved_domain_accounts.get(pair, set()):
-                totals[0] += 1
-        count = len(group['Account'])
-        label = group['Blast/Sub ID'] if key[0] == 'identifier' else (key[1] if key[0] == 'message-id' else group['Subject'])
-        messages.append({'Message': label, 'Moved / delivered': f'{len(moved_accounts)} / {count}',
-                         'Moved %': f'{100 * len(moved_accounts) / count:.1f}%' if count else '—'})
-    domain_rows = [{'Domain': domain, 'Moved / observed': f'{moved_count} / {total}',
-                    'Moved %': f'{100 * moved_count / total:.1f}%'}
-                   for domain, (moved_count, total) in sorted(domains.items())]
-    return domain_rows, messages
-
-def account_movement_stats(address, observations, events):
-    observed = {movement_key({**item, 'Account': address}) for item in observations}
-    moved = {movement_key(item) for item in events if item.get('Account') == address}
-    return len(moved & observed), len(observed)
+                pairs.add((domain, movement_key(item), account))
+    observed_domains = {domain for domain, _, _ in observed_pairs}
+    moved_domains = {domain for domain, _, _ in observed_pairs & moved_pairs}
+    return len(matched_messages), len(observed_groups), len(moved_domains), len(observed_domains)
 
 # ---------- Session state defaults ----------
 if "mailbox_data" not in st.session_state:
@@ -1075,7 +1080,7 @@ elif not monitor_enabled:
     st.session_state.manual_check_pending = False
 
 with counts_slot:
-    st.markdown("### 📊 Email Counts per Account")
+    st.markdown("### 📊 Movement by Account")
     if not selected_addresses:
         st.write("Select accounts to see their statistics.")
     else:
@@ -1084,20 +1089,20 @@ with counts_slot:
             with col:
                 mailbox = st.session_state.mailbox_data.get(em)
                 if mailbox is None:
-                    st.metric(label=em.split('@')[0], value='—')
-                    st.caption('Not fetched yet')
+                    st.markdown(f"**{em.split('@')[0]}**")
+                    st.caption('Messages moved: —')
+                    st.caption('Domains moved: —')
                     continue
                 df = mailbox['df']
-                st.metric(label=em.split('@')[0], value=len(df))
-                new_count = st.session_state.get('last_new_counts', {}).get(em)
-                moves = st.session_state.get('last_move_counts', {}).get(em)
-                new_text = str(new_count) if new_count is not None else '—'
-                move_text = str(moves) if moves is not None else '—'
-                moved, observed = account_movement_stats(em, df.to_dict('records'), st.session_state.get('spam_events', []))
-                percentage = f'{100 * moved / observed:.1f}%' if observed else '—'
-                st.caption(f"Last: {new_text} new → {move_text} moved")
-                st.caption(f"Moved: {moved} / {observed} ({percentage})")
-        st.caption("Moved counts distinct messages ever detected in Spam for each account during this session. — means not checked or failed.")
+                observations = [{**item, 'Account': em} for item in df.to_dict('records')]
+                events = [event for event in st.session_state.get('spam_events', []) if event['Account'] == em]
+                moved_messages, messages, moved_domains, domains = overall_movement_stats(observations, events)
+                message_pct = f'{100 * moved_messages / messages:.1f}%' if messages else '—'
+                domain_pct = f'{100 * moved_domains / domains:.1f}%' if domains else '—'
+                st.markdown(f"**{em.split('@')[0]}**")
+                st.caption(f'Messages moved: {message_pct}')
+                st.caption(f'Domains moved: {domain_pct}')
+        st.caption('Percentages count distinct Blast/Sub IDs and domains ever detected as moved in this session. — means no matching messages or domains were observed.')
     st.markdown('---')
 
 if 'last_fetch_seconds' in st.session_state:
@@ -1130,29 +1135,18 @@ for address in selected_addresses:
 if observations:
     all_movement_groups = grouped_movements(selected_events)
     movement_groups = {key: group for key, group in all_movement_groups.items() if key[0] == 'identifier'}
-    domain_rows, message_rows = movement_statistics(observations, selected_events)
-    main_col, summary_col = st.columns([4, 1])
-    with summary_col:
-        st.write('Moves by domain')
-        st.dataframe(pd.DataFrame(domain_rows, columns=['Domain', 'Moved %']), hide_index=True, height=200, use_container_width=True)
-        st.write('Moves by message')
-        st.dataframe(pd.DataFrame(message_rows, columns=['Message', 'Moved %']), hide_index=True, height=200, use_container_width=True)
-        with st.expander('Moves by IP'):
-            counts = Counter(value for group in all_movement_groups.values() for value in group['IP'])
-            summary = pd.DataFrame(counts.most_common(), columns=['IP', 'Unique mails moved'])
-            st.dataframe(summary, hide_index=True, use_container_width=True)
-    with main_col:
-        st.subheader('Detected inbox-to-spam moves')
-        st.caption('Matched by Blast/Sub ID only. Domain % is moved messages ÷ observed messages; message % is moved accounts ÷ observed accounts. Selected accounts and fetched mail in this session are included.')
-        rows = [{'Domain': ', '.join(sorted(group['Domain'])) or '-',
-                 'Subject': group['Subject'], 'Blast/Sub ID': group['Blast/Sub ID'],
-                 'Moved accounts': len(group['Account']), 'Accounts': ', '.join(sorted(group['Account'])),
-                 'IPs': ', '.join(sorted(group['IP'])) or '-', 'Detected': ', '.join(sorted(group['Detected'])) or '-'}
-                for group in movement_groups.values()]
-        if rows:
-            st.dataframe(pd.DataFrame(rows[::-1]), hide_index=True, use_container_width=True)
-        else:
-            st.info('No inbox-to-spam moves with a Blast/Sub ID detected yet.')
+    current_counts = inbox_moved_counts(observations, st.session_state.monitor_states)
+    st.subheader('Detected inbox-to-spam moves')
+    st.caption('Inbox / moved uses each account’s last observed status; messages missing from both folders are excluded. Accounts moved (ever) is the session history.')
+    rows = [{'Domain': ', '.join(sorted(group['Domain'])) or '-',
+             'Subject': group['Subject'], 'Blast/Sub ID': group['Blast/Sub ID'],
+             'Inbox / moved': current_counts.get(key, '—'), 'Accounts moved (ever)': ', '.join(sorted(group['Account'])),
+             'IPs': ', '.join(sorted(group['IP'])) or '-', 'Detected': ', '.join(sorted(group['Detected'])) or '-'}
+            for key, group in movement_groups.items()]
+    if rows:
+        st.dataframe(apply_default_index(pd.DataFrame(rows[::-1])), hide_index=False, use_container_width=True)
+    else:
+        st.info('No inbox-to-spam moves with a Blast/Sub ID detected yet.')
 else:
     col_f1.caption('No moves detected yet.')
 
