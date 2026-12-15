@@ -269,19 +269,15 @@ def extract_sending_ip(msg):
     return "-"
 
 # Sub-ID extraction
-ID_RE = re.compile(
-r'\b(GRM-[A-Za-z0-9.\-]+|GMFP-[A-Za-z0-9.\-]+|GTC-[A-Za-z0-9.\-]+|GRTC-[A-Za-z0-9.\-]+)\b',
-re.I
-)
+SUB_ID_PREFIXES = ('GRM-', 'GMFP-', 'GTC-', 'GRTC-', 'GBM-', 'GMB-', 'GBTC-',
+                   'AJTC-', 'GM-', 'GIFST-', 'AGM-', 'AGMB-')
+ID_RE = re.compile(r'\b((?:' + '|'.join(map(re.escape, SUB_ID_PREFIXES)) + r')[A-Za-z0-9.\-]+)\b', re.I)
 
 def map_id_to_type(sub_id):
     if not sub_id: return "-"
-    lid = sub_id.lower()
-    if lid.startswith('grm'): return 'FPR'
-    if lid.startswith('gmfp'): return 'FP'
-    if lid.startswith('gtc'): return 'FPTC'
-    if lid.startswith('grtc'): return 'FPRTC'
-    return "-"
+    prefix = sub_id.split('-', 1)[0].upper()
+    return {'GRM': 'FPR', 'GMFP': 'FP', 'GTC': 'FPTC', 'GRTC': 'FPRTC',
+            'GMB': 'ISFT', 'GBTC': 'ISFT_TC'}.get(prefix, '-')
 
 
 BLAST_ID_RE = re.compile(r'^[0-9][A-Za-z0-9]{11}$')
@@ -401,7 +397,7 @@ def extract_subid_from_msg(msg):
         msg.get("Message-ID", "") or msg.get("Message-Id", "") or ""
     )
 
-    prefixes = ("GRM-", "GMFP-", "GTC-", "GRTC-")
+    prefixes = SUB_ID_PREFIXES
 
     if msg_id_raw:
 
@@ -410,7 +406,7 @@ def extract_subid_from_msg(msg):
 
         for token in tokens:
 
-            if not token or len(token) < 6:
+            if not token:
                 continue
 
             # direct plain token
@@ -1174,7 +1170,7 @@ def get_identifier_column_name(df):
     values = values[values != "-"]
     if values.empty:
         return "Blast/Sub ID"
-    subid_mask = values.str.match(r'^(GRM|GMFP|GTC|GRTC)-', case=False, na=False)
+    subid_mask = values.str.upper().str.startswith(SUB_ID_PREFIXES, na=False)
     subid_count = int(subid_mask.sum())
     blast_count = int((~subid_mask).sum())
     if subid_count > 0 and blast_count == 0:
